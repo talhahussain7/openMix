@@ -1,0 +1,6 @@
+build*/
+.DS_Store
+._*
+.agents/
+.claude/
+skills-lock.json
