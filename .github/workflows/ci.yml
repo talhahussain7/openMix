@@ -23,8 +23,18 @@ jobs:
           ref: "9.0.0"
           path: JUCE
 
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: ci-macos-14
+
       - name: Configure
-        run: cmake -B build -G Xcode -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -B build -G Xcode -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache
+          -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
         working-directory: openMix
 
       - name: Build
