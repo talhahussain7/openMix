@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+
+    steps:
+      - name: Check out openMix
+        uses: actions/checkout@v4
+        with:
+          path: openMix
+
+      - name: Check out JUCE (sibling checkout, per CMakeLists.txt)
+        uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: "9.0.0"
+          path: JUCE
+
+      - name: Configure
+        run: cmake -B build -G Xcode -DCMAKE_BUILD_TYPE=Release
+        working-directory: openMix
+
+      - name: Build
+        run: cmake --build build --config Release
+        working-directory: openMix
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+        working-directory: openMix

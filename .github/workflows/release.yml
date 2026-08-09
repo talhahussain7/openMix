@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-and-release:
+    runs-on: macos-14
+
+    steps:
+      - name: Check out openMix
+        uses: actions/checkout@v4
+        with:
+          path: openMix
+
+      - name: Check out JUCE (sibling checkout, per CMakeLists.txt)
+        uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: "9.0.0"
+          path: JUCE
+
+      - name: Configure
+        run: cmake -B build -G Xcode -DCMAKE_BUILD_TYPE=Release
+        working-directory: openMix
+
+      - name: Build
+        run: cmake --build build --config Release
+        working-directory: openMix
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+        working-directory: openMix
+
+      - name: Package
+        run: |
+          artefacts="build/openMix_artefacts/Release"
+          stage="openMix-macOS-${GITHUB_REF_NAME}"
+          mkdir -p "$stage"
+          cp -R "$artefacts/AU/openMix.component" "$stage/"
+          cp -R "$artefacts/VST3/openMix.vst3" "$stage/"
+          cp -R "$artefacts/Standalone/openMix.app" "$stage/"
+          cp README.md "$stage/"
+          ditto -c -k --sequesterRsrc --keepParent "$stage" "$stage.zip"
+        working-directory: openMix
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: openMix/openMix-macOS-${{ github.ref_name }}.zip
+          prerelease: true
+          generate_release_notes: true
+          body: |
+            First alpha build of openMix. Unsigned and not notarized —
+            on first launch, macOS Gatekeeper will block it; right-click
+            the plugin/app and choose "Open", or clear the quarantine flag:
+
+            ```sh
+            xattr -dr com.apple.quarantine openMix.component openMix.vst3 openMix.app
+            ```
+
+            Not yet suitable for production mixing sessions. See README
+            "Status" section.

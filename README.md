@@ -58,6 +58,8 @@ See [docs/features.md](docs/features.md) for the full, current feature list. Sum
 
 ## Getting Started
 
+Prebuilt alpha builds (AU, VST3, Standalone — unsigned, not notarized) are published on the [Releases](../../releases) page for tagged versions. To build from source:
+
 ### Prerequisites
 
 - macOS 12.0 or later
