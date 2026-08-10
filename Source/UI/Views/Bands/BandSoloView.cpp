@@ -207,10 +207,8 @@ void BandSoloView::paint (juce::Graphics& g)
 {
     materials::drawPanel (g, getLocalBounds().toFloat(), palette);
 
-    materials::drawEngravedText (g, "BAND SOLO", headerArea, fonts::sectionHeader (headerFontHeight),
+    materials::drawEngravedText (g, "BAND SOLO", headerArea, fonts::sectionHeader (10.0f),
                                  palette.slate300, juce::Justification::centredLeft);
-    materials::drawEngravedText (g, "MIX + REF", headerArea, fonts::readout (headerFontHeight * 0.85f),
-                                 palette.dataReference, juce::Justification::centredRight);
 
     const auto soloed = bandIsolation.getSoloedBand();
 

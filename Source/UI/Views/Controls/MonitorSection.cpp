@@ -92,7 +92,7 @@ void MonitorSection::paint (juce::Graphics& g)
     omix::materials::drawPanel (g, getLocalBounds().toFloat(), pal);
 
     omix::materials::drawEngravedText (g, "MONITOR", headerArea.toFloat(),
-                                       omix::fonts::sectionHeader (headerFontHeight), pal.slate300,
+                                       omix::fonts::sectionHeader (10.0f), pal.slate300,
                                        juce::Justification::centredLeft);
 
     for (int i = 0; i < numModes; ++i)

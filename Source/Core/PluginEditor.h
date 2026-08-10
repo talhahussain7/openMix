@@ -114,8 +114,8 @@ private:
 
     //== Analyzer trim knob drags (ticket "Analyzer trims and readouts") ======
     // SMOOTH/RANGE/AVG WIN share one undoable drag gesture, keyed by their
-    // index into trimKnobAreas; TILT (index 0) never starts one, since it has
-    // no engine parameter behind it yet.
+    // index into trimKnobAreas. TILT was removed - it never had an engine
+    // parameter behind it (the analyzer's own slope toolbar owns tilt).
     class SetTrimProportionAction;
     void setTrimProportionDirect (int knobIndex, float proportion);
     void applyTrimProportion (int knobIndex, float proportion);
@@ -172,10 +172,9 @@ private:
     // Edge-detects transport stop, which resets the analysis to zero.
     bool wasPlaying = false;
 
-    // TILT, SMOOTH, RANGE, AVG WIN knobs in the footer (design §5). TILT is
-    // painted but inert (the analyzer's own slope toolbar owns tilt); the
-    // other three are drag proportions in [0, 1].
-    std::array<juce::Rectangle<int>, 4> trimKnobAreas;
+    // SMOOTH, RANGE, AVG WIN knobs in the footer (design §5), each a drag
+    // proportion in [0, 1]. TILT was removed (never had an engine parameter).
+    std::array<juce::Rectangle<int>, 3> trimKnobAreas;
     float smoothProportion = 0.5f;
     float rangeProportion = 0.5f;
     float avgWinProportion = 0.5f;
@@ -214,7 +213,7 @@ private:
 
     // The hero view: fills the workspace until the oscilloscope and vectorscope
     // land beneath it.
-    omix::SpectrumView spectrum { lookAndFeel.getPalette(), processorRef.getUndoManager(), processorRef.getGuideStore() };
+    omix::SpectrumView spectrum { lookAndFeel.getPalette(), processorRef.getUndoManager(), processorRef.getGuideStore(), processorRef.getBandIsolation() };
 
     // Lower pane: oscilloscope on the left, vectorscope on the right
     // (design §5 layout). The oscilloscope pane shows the live mix until a

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnalysisEngine.h"
+#include "BandIsolation.h"
 #include "GuideStore.h"
 #include "Theme.h"
 
@@ -13,8 +14,10 @@ namespace omix
 
 /**
     The main analyzer scope: toolbar with the slope selector on top, spectrum
-    well beneath, and the mix-minus-reference delta strip under that when it is
-    switched on (design §5 mock, "ANALYZE").
+    well beneath. The mix-vs-reference comparison lives in the hover readout
+    (paintCursorReadout()) rather than a separate delta strip - hovering the
+    well shows frequency, MIX/REF level and their difference at that exact
+    point, with a dot marking each curve (design §5 mock, "ANALYZE").
 
     Rendering rule from spec §2: the curve is a pre-built Path rebuilt only when
     a new snapshot lands or the slope changes — never per frame. The GL context
@@ -27,7 +30,7 @@ public:
         so the target-line drag is one Cmd+Z away from gone the same way a
         loop-region drag is. `guideStoreIn` is the processor's own GuideStore,
         so a saved guide set outlives this editor. */
-    SpectrumView (const Palette&, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn);
+    SpectrumView (const Palette&, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn, BandIsolation& bandIsolationIn);
     ~SpectrumView() override;
 
     /** UI thread, once per timer tick. Rebuilds the curves and repaints only if
@@ -68,6 +71,24 @@ public:
         for the mock's workspace filter). */
     void setBypassed (bool shouldBeBypassed) { if (bypassed != shouldBeBypassed) { bypassed = shouldBeBypassed; repaint(); } }
 
+    /** Whether this view is currently the promoted main scope, as opposed to
+        sitting demoted in a mini lower-row slot. Kept in sync by PluginEditor
+        whenever the promoted scope changes or the layout recomputes. */
+    void setIsMainScope (bool shouldBeMainScope)
+    {
+        if (isMainScope == shouldBeMainScope)
+            return;
+
+        isMainScope = shouldBeMainScope;
+        repaint();
+    }
+
+    /** Fires when the user clicks this view while it is demoted to a mini
+        slot - PluginEditor wires this to setMainScope() the same way the
+        SPECTR/WAVE/VECTOR toolbar buttons already do. Never fires while this
+        view is the main scope. */
+    std::function<void()> onRequestPromote;
+
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -76,12 +97,17 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
 
+    /** GL context creation/attachment can block on window-server/GPU-driver
+        setup, so it must not happen synchronously in the constructor (many
+        hosts construct the editor on a thread they are themselves
+        synchronously waiting on). Deferred here until the component is
+        actually showing in a real top-level window, attached once. */
+    void parentHierarchyChanged() override;
+
 private:
     void rebuildPaths();
-    void rebuildDeltaPaths();
     void layOutWells();
     void layOutPlacementBar();
-    void updateAdvice();
     void refreshMixCurve();
 
     void promptSaveGuideSet();
@@ -90,7 +116,7 @@ private:
 
     void paintToolbar (juce::Graphics&);
     void paintScopeWell (juce::Graphics&);
-    void paintDeltaWell (juce::Graphics&);
+    void paintBandFocusOverlay (juce::Graphics&);
     void paintLegend (juce::Graphics&);
     void paintCursorReadout (juce::Graphics&);
     void paintGuideZones (juce::Graphics&);
@@ -105,7 +131,6 @@ private:
     float xForFrequency (float hz) const noexcept;
     float frequencyForX (float x) const noexcept;
     float yForDecibels (float db) const noexcept;
-    float yForDelta (float db) const noexcept;
     float yForTargetLine (float db) const noexcept;
 
     bool isOverTargetHandle (juce::Point<float>) const noexcept;
@@ -121,6 +146,7 @@ private:
 
     juce::UndoManager& undoManager;
     GuideStore& guideStore;
+    BandIsolation& bandIsolation;
 
     const Palette& palette;
 
@@ -129,18 +155,15 @@ private:
     Palette activePalette { Palette::dark() };
     bool bypassed = false;
 
+    // See setIsMainScope()/onRequestPromote above.
+    bool isMainScope = true;
+
     // Slope options of spec §3, default +4.5 dB/oct (the perceptual tilt).
     static constexpr float slopeOptions[] { 0.0f, 1.0f, 3.0f, 4.5f, 6.0f };
     static constexpr size_t defaultSlopeIndex = 3;
     float slope = slopeOptions[defaultSlopeIndex];
 
-    // The delta strip's vertical range, from the mock's ±6 dB gutter labels.
-    static constexpr float deltaRangeDb = 6.0f;
-
     std::array<juce::TextButton, 5> slopeButtons;
-    // The Δ has to go in as an explicit UTF-8 pointer: as a bare char* literal
-    // JUCE read the two bytes as Latin-1 and the button said "Î" MIX-REF.
-    juce::TextButton deltaButton { juce::String (juce::CharPointer_UTF8 ("\xce\x94 MIX-REF")) };
 
     // "CAPTURE", not "CAPTURE CURVE" - the camera icon beside it already says
     // what is being captured, and the longer form clipped to "CAPTURE CURV".
@@ -158,7 +181,7 @@ private:
     bool frozen = false;
     std::array<float, SpectrumEngine::numPoints> frozenCurveDb;
 
-    juce::Rectangle<int> toolbarArea, wellArea, plotArea, deltaWellArea, deltaPlotArea, placementBarArea;
+    juce::Rectangle<int> toolbarArea, wellArea, plotArea, placementBarArea;
 
     // Below this width the toolbar's SLOPE/dB-oct/AVG/INST/CAPTURE controls
     // and the whole PLACEMENT bar no longer fit without clipping - matches
@@ -206,7 +229,6 @@ private:
 
     bool referenceValid = false;
     bool linkEnabled = false;
-    bool deltaEnabled = true;
 
     // RANGE trim: the well's vertical span. Ceiling is always 0 dB. Bounds
     // live in SpectrumEngine (single source of truth, ticket "Analysis graph
@@ -218,7 +240,6 @@ private:
     bool signalActive = false;
 
     juce::String referenceName;
-    juce::String deltaAdvice;
 
     TargetCurve target;
 
@@ -237,7 +258,6 @@ private:
     juce::Path curveStroke, curveFill;
     juce::Path referenceStroke, referenceFill;
     juce::Path targetStroke;
-    juce::Path deltaStroke, deltaFill;
 
     // Scope rendering is GL-backed per spec §2; the context owns this component's
     // repaints for as long as it is attached, which means paint() runs on the
@@ -249,6 +269,7 @@ private:
     juce::CriticalSection stateLock;
 
     juce::OpenGLContext openGLContext;
+    bool glContextAttached = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SpectrumView)
 };
