@@ -43,6 +43,13 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
     {
         processorRef.getAnalysisEngine().setWaveformTimeBase (timeBase);
     };
+
+    // Clicking a demoted/mini scope panel promotes it, the same effect as
+    // the SPECTR/WAVE/VECTOR toolbar buttons.
+    spectrum.onRequestPromote     = [this] { setMainScope (MainScope::spectrum); };
+    waveformView.onRequestPromote = [this] { setMainScope (MainScope::waveform); };
+    stereoView.onRequestPromote   = [this] { setMainScope (MainScope::stereo); };
+
     addAndMakeVisible (stereoView);
     addAndMakeVisible (abSwitch);
     addAndMakeVisible (referenceDrawer);
@@ -111,9 +118,9 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
     // Push the trim knobs' starting proportions into the engines they drive,
     // so RANGE/SMOOTH/AVG WIN read true from the first frame instead of only
     // taking effect after the first drag.
-    applyTrimProportion (1, smoothProportion);
-    applyTrimProportion (2, rangeProportion);
-    applyTrimProportion (3, avgWinProportion);
+    applyTrimProportion (0, smoothProportion);
+    applyTrimProportion (1, rangeProportion);
+    applyTrimProportion (2, avgWinProportion);
 
     setWantsKeyboardFocus (true);
     setSize (baseWidth, baseHeight);
@@ -388,7 +395,7 @@ void OpenMixAudioProcessorEditor::layOutChassis()
     row.removeFromRight (px (14));
     knobRowArea = row;
 
-    // TILT / SMOOTH / RANGE / AVG WIN (ticket "Analyzer trims and readouts");
+    // SMOOTH / RANGE / AVG WIN (ticket "Analyzer trims and readouts");
     // computed here rather than re-derived inside paintFooter so mouseDown
     // and mouseDrag can hit-test the same rectangles the paint uses.
     {
@@ -542,14 +549,6 @@ void OpenMixAudioProcessorEditor::paintHeader (juce::Graphics& g)
                                        omix::fonts::sectionHeader (pxf (10.0f)), pal.slate300,
                                        juce::Justification::centredLeft);
 
-    // Preset field, left-aligned after the wordmark as the mock has it.
-    row.removeFromLeft (pxf (18.0f));
-    auto preset = row.removeFromLeft (pxf (230.0f)).withSizeKeepingCentre (pxf (230.0f), pxf (26.0f));
-    omix::materials::drawWell (g, preset, pal, radiusFor (omix::radius::control));
-    omix::materials::drawIlluminatedText (g, "INIT", preset.reduced (pxf (10.0f), 0.0f),
-                                          omix::fonts::readout (pxf (11.0f)),
-                                          pal.copper, juce::Justification::centredLeft);
-
     omix::materials::drawEngravedText (g, "v" JucePlugin_VersionString,
                                        header.removeFromRight (pxf (60.0f)).reduced (pxf (14.0f), 0.0f),
                                        omix::fonts::controlLabel (pxf (9.0f)), pal.slate300,
@@ -595,7 +594,7 @@ void OpenMixAudioProcessorEditor::paintViewButtons (juce::Graphics& g)
 
         if (engaged)
             omix::materials::drawIlluminatedText (g, text, bounds, omix::fonts::controlLabel (pxf (10.0f)),
-                                                  pal.copperBright, juce::Justification::centred);
+                                                  pal.graphite900, juce::Justification::centred);
         else
             omix::materials::drawEngravedText (g, text, bounds, omix::fonts::controlLabel (pxf (10.0f)),
                                                pal.slate300, juce::Justification::centred);
@@ -758,15 +757,15 @@ void OpenMixAudioProcessorEditor::paintFooter (juce::Graphics& g)
     }
 
     //== Analyzer trims ========================================================
-    // TILT stays inert - the slope toolbar in the analyzer already owns tilt,
-    // and a second control for the same value would just be confusing.
     // SMOOTH, RANGE and AVG WIN are live drags (ticket "Analyzer trims and
     // readouts"); trimKnobAreas is computed once in layOutChassis so this
-    // paint and mouseDown/mouseDrag agree on where they are.
+    // paint and mouseDown/mouseDrag agree on where they are. TILT was removed
+    // (it never had an engine parameter - the slope toolbar in the analyzer
+    // already owns tilt, so the knob only looked interactive without doing
+    // anything).
     {
         const struct { const char* label; juce::String value; float proportion; } trims[]
         {
-            { "TILT",    "+1.4 dB", 0.62f },
             { "SMOOTH",  omix::SpectrumEngine::smoothOctaveLabel (smoothProportion), smoothProportion },
             { "RANGE",   juce::String (juce::roundToInt (omix::SpectrumEngine::rangeDbFor (rangeProportion))) + " dB", rangeProportion },
             { "AVG WIN", juce::String (omix::SpectrumEngine::averageWindowSecondsFor (avgWinProportion), 1) + " s", avgWinProportion }
@@ -1141,12 +1140,15 @@ void OpenMixAudioProcessorEditor::resized()
         layOutChassis();
 
     spectrum.setBounds (areaForScope (MainScope::spectrum));
+    spectrum.setIsMainScope (mainScope == MainScope::spectrum);
 
     const auto waveformSlot = areaForScope (MainScope::waveform);
     waveformView.setBounds (waveformSlot);
     fullTrackWaveformView.setBounds (waveformSlot);
+    waveformView.setIsMainScope (mainScope == MainScope::waveform);
 
     stereoView.setBounds (areaForScope (MainScope::stereo));
+    stereoView.setIsMainScope (mainScope == MainScope::stereo);
     abSwitch.setBounds (abSwitchArea);
     monitorSection.setBounds (monitorArea);
     bandSoloView.setBounds (bandSoloArea);
@@ -1227,14 +1229,13 @@ void OpenMixAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
         }
     }
 
-    // Analyzer trims: index 0 (TILT) has no engine parameter yet and stays
-    // inert, per the comment beside trimKnobAreas.
-    for (int i = 1; i < (int) trimKnobAreas.size(); ++i)
+    // Analyzer trims: SMOOTH (0), RANGE (1), AVG WIN (2).
+    for (int i = 0; i < (int) trimKnobAreas.size(); ++i)
     {
         if (trimKnobAreas[(size_t) i].contains (event.getPosition()))
         {
             draggingTrimKnob = i;
-            trimDragStartProportion = i == 1 ? smoothProportion : i == 2 ? rangeProportion : avgWinProportion;
+            trimDragStartProportion = i == 0 ? smoothProportion : i == 1 ? rangeProportion : avgWinProportion;
             processorRef.getUndoManager().beginNewTransaction ("Adjust analyzer trim");
             return;
         }
@@ -1253,8 +1254,8 @@ void OpenMixAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
 
     // Coalesced into the one transaction mouseDown opened, the same
     // gesture-drag-is-one-undo-step convention SpectrumView's target line uses.
-    const auto before = draggingTrimKnob == 1 ? smoothProportion
-                       : draggingTrimKnob == 2 ? rangeProportion
+    const auto before = draggingTrimKnob == 0 ? smoothProportion
+                       : draggingTrimKnob == 1 ? rangeProportion
                                                 : avgWinProportion;
     processorRef.getUndoManager().perform (new SetTrimProportionAction (*this, draggingTrimKnob, before, proportion));
 
@@ -1268,9 +1269,9 @@ void OpenMixAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
 
 void OpenMixAudioProcessorEditor::setTrimProportionDirect (int knobIndex, float proportion)
 {
-    if (knobIndex == 1)      smoothProportion = proportion;
-    else if (knobIndex == 2) rangeProportion  = proportion;
-    else if (knobIndex == 3) avgWinProportion = proportion;
+    if (knobIndex == 0)      smoothProportion = proportion;
+    else if (knobIndex == 1) rangeProportion  = proportion;
+    else if (knobIndex == 2) avgWinProportion = proportion;
     else                     return;
 
     applyTrimProportion (knobIndex, proportion);
@@ -1282,12 +1283,12 @@ void OpenMixAudioProcessorEditor::applyTrimProportion (int knobIndex, float prop
     // SMOOTH and AVG WIN drive the analysis-thread engines directly (mix and
     // reference alike, so the comparison stays meaningful); RANGE only ever
     // affected how the scope draws, so it goes straight to the view.
-    if (knobIndex == 1)
+    if (knobIndex == 0)
         processorRef.getAnalysisEngine().setSpectrumSmoothingFractionOctave (
             omix::SpectrumEngine::smoothFractionOctaveFor (proportion));
-    else if (knobIndex == 2)
+    else if (knobIndex == 1)
         spectrum.setDisplayRangeDb (omix::SpectrumEngine::rangeDbFor (proportion));
-    else if (knobIndex == 3)
+    else if (knobIndex == 2)
         processorRef.getAnalysisEngine().setSpectrumAverageWindowSeconds (
             omix::SpectrumEngine::averageWindowSecondsFor (proportion));
 }
@@ -1358,6 +1359,8 @@ void OpenMixAudioProcessorEditor::setLinkEnabled (bool shouldLink)
     // gates spectrum comparison exactly as it always has, confident match or not.
     processorRef.getReferencePlayer().setAnalysisEnabled (shouldLink);
     spectrum.setLinkEnabled (shouldLink);
+    stereoView.setLinkEnabled (shouldLink);
+    waveformView.setLinkEnabled (shouldLink);
 
     if (shouldLink)
         triggerAlignment();

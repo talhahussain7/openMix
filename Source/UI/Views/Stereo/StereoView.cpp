@@ -25,23 +25,24 @@ namespace
 
 StereoView::StereoView (const Palette& p) : livePalette (p), palette (p)
 {
-    zoom.setRange (1.0, 4.0, 0.1);
-    zoom.setValue (1.0, juce::dontSendNotification);
-    zoom.onValueChange = [this]
-    {
-        // Zoom is a display transform like the spectrum's slope, so it
-        // re-scales the cloud already on screen rather than waiting for audio.
-        rebuildCloud();
-        repaint();
-    };
-
-    addAndMakeVisible (zoom);
 }
 
 //==============================================================================
 void StereoView::setSnapshot (const AnalysisEngine::Snapshot& snapshot)
 {
     stereo = snapshot.stereo;
+    referenceStereo = snapshot.referenceStereo;
+    referenceValid = snapshot.referenceValid;
+    rebuildCloud();
+    repaint();
+}
+
+void StereoView::setLinkEnabled (bool shouldLink)
+{
+    if (linkEnabled == shouldLink)
+        return;
+
+    linkEnabled = shouldLink;
     rebuildCloud();
     repaint();
 }
@@ -49,22 +50,63 @@ void StereoView::setSnapshot (const AnalysisEngine::Snapshot& snapshot)
 void StereoView::rebuildCloud()
 {
     cloudPoints.clear();
+    referenceCloudPoints.clear();
 
-    if (scopeCircle.isEmpty() || stereo.numValidPoints < 1)
+    if (scopeCircle.isEmpty())
         return;
 
     const auto centre = scopeCircle.getCentre();
-    const auto radius = scopeCircle.getWidth() * 0.5f * (float) zoom.getValue();
+    const auto radius = scopeCircle.getWidth() * 0.5f;
 
     const auto toScreen = [&] (StereoEngine::Point p)
     {
         return juce::Point<float> (centre.x + p.x * radius, centre.y + p.y * radius);
     };
 
-    cloudPoints.reserve ((size_t) stereo.numValidPoints);
+    if (stereo.numValidPoints >= 1)
+    {
+        cloudPoints.reserve ((size_t) stereo.numValidPoints);
 
-    for (int i = 0; i < stereo.numValidPoints; ++i)
-        cloudPoints.push_back (toScreen (stereo.points[(size_t) i]));
+        for (int i = 0; i < stereo.numValidPoints; ++i)
+            cloudPoints.push_back (toScreen (stereo.points[(size_t) i]));
+    }
+
+    if (hasReferenceCloud() && referenceStereo.numValidPoints >= 1)
+    {
+        referenceCloudPoints.reserve ((size_t) referenceStereo.numValidPoints);
+
+        for (int i = 0; i < referenceStereo.numValidPoints; ++i)
+            referenceCloudPoints.push_back (toScreen (referenceStereo.points[(size_t) i]));
+    }
+}
+
+void StereoView::mouseUp (const juce::MouseEvent& e)
+{
+    // Only the demoted/mini state promotes on click - the main scope has no
+    // existing click behaviour of its own to protect, but early-returning
+    // here keeps the two states from ever both firing.
+    if (isMainScope || ! contains (e.getPosition()))
+        return;
+
+    if (onRequestPromote != nullptr)
+        onRequestPromote();
+}
+
+void StereoView::mouseEnter (const juce::MouseEvent&)
+{
+    isHovering = true;
+
+    // Demoted: a plain pointing hand says "clickable to promote" - main
+    // scope keeps its normal cursor.
+    setMouseCursor (isMainScope ? juce::MouseCursor::NormalCursor
+                                : juce::MouseCursor::PointingHandCursor);
+    repaint();
+}
+
+void StereoView::mouseExit (const juce::MouseEvent&)
+{
+    isHovering = false;
+    repaint();
 }
 
 //==============================================================================
@@ -114,6 +156,16 @@ void StereoView::paint (juce::Graphics& g)
         // natural overlap (design §6).
         constexpr float dotRadius = 1.1f;
 
+        // The reference goes down first so the mix always reads on top of it -
+        // same z-order convention as SpectrumView's reference curve.
+        if (! referenceCloudPoints.empty())
+        {
+            g.setColour (palette.dataReference.withAlpha (0.35f));
+
+            for (const auto& point : referenceCloudPoints)
+                g.fillEllipse (point.x - dotRadius, point.y - dotRadius, dotRadius * 2.0f, dotRadius * 2.0f);
+        }
+
         g.setColour (palette.dataPrimary.withAlpha (0.35f));
 
         for (const auto& point : cloudPoints)
@@ -128,21 +180,10 @@ void StereoView::paint (juce::Graphics& g)
                                      juce::Justification::topRight);
     }
 
-    //== Zoom row ==============================================================
-    {
-        auto row = zoomArea.toFloat();
-
-        materials::drawEngravedText (g, "ZOOM", row.removeFromLeft (38.0f),
-                                     fonts::controlLabel (9.0f), palette.slate300,
-                                     juce::Justification::centredLeft);
-
-        materials::drawIlluminatedText (g, u8 ("\xc3\x97") + juce::String (zoom.getValue(), 1),
-                                        row.removeFromRight (30.0f),
-                                        fonts::readout (10.0f), palette.copper,
-                                        juce::Justification::centredRight);
-    }
-
     //== Correlation bar =======================================================
+    // The CORR bar stays visible even when demoted to a mini slot - only the
+    // BASS MONO/WIDTH readouts below it (which need more room to stay
+    // legible) are dropped in that state.
     {
         auto bar = correlationArea.toFloat();
         materials::drawWell (g, bar, palette, radius::control);
@@ -179,6 +220,7 @@ void StereoView::paint (juce::Graphics& g)
     }
 
     //== BASS MONO / WIDTH readouts ===========================================
+    if (isMainScope)
     {
         auto row = readoutArea.toFloat();
         const auto cellWidth = (row.getWidth() - 6.0f) * 0.5f;
@@ -207,9 +249,27 @@ void StereoView::paint (juce::Graphics& g)
                                          fonts::controlLabel (9.0f), palette.slate300,
                                          juce::Justification::centredLeft);
 
-            materials::drawIlluminatedText (g, cell.value, inner, fonts::readout (11.0f),
+            // 11pt clips "< 90 Hz \xc2\xb7 100%" (the worst-case BASS MONO value)
+            // at typical cell widths - both cells drop to 9.5pt so the two
+            // readouts still read as one consistent row.
+            materials::drawIlluminatedText (g, cell.value, inner, fonts::readout (9.5f),
                                             cell.colour, juce::Justification::centredLeft);
         }
+    }
+
+    // Demoted-to-mini click affordance: the pointing-hand cursor (see
+    // mouseEnter()) plus this hover overlay, together - shown only while
+    // hovering so the mini slot isn't permanently dimmed.
+    if (! isMainScope && isHovering)
+    {
+        auto bounds = getLocalBounds().toFloat();
+
+        g.setColour (juce::Colours::black.withAlpha (alpha::miniHoverDim));
+        g.fillRoundedRectangle (bounds, radius::panel);
+
+        materials::drawIlluminatedText (g, "Click to expand", bounds,
+                                        fonts::sectionHeader (12.0f), palette.slate100,
+                                        juce::Justification::centred);
     }
 }
 
@@ -226,17 +286,12 @@ void StereoView::resized()
     correlationArea = content.removeFromBottom (26);
     content.removeFromBottom (8);
 
-    zoomArea = content.removeFromBottom (18);
-    content.removeFromBottom (8);
-
     scopeArea = content;
 
     // The goniometer is square whatever shape the well ends up: a stretched
     // Lissajous figure would misreport the phase angles it exists to show.
     const auto side = (float) juce::jmin (scopeArea.getWidth(), scopeArea.getHeight()) - 16.0f;
     scopeCircle = juce::Rectangle<float> (side, side).withCentre (scopeArea.toFloat().getCentre());
-
-    zoom.setBounds (zoomArea.withTrimmedLeft (38).withTrimmedRight (34));
 
     rebuildCloud();
 }

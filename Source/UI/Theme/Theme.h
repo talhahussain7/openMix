@@ -100,6 +100,11 @@ namespace alpha
     // Loop-select cells and their labels, when there's no playhead to make
     // bar-aligned loop points mean anything (spec §4).
     constexpr float dimmedNoPlayhead = 0.4f;
+
+    // The dim wash under "Click to expand" on a demoted/mini scope, hovered -
+    // dark enough to read as a scrim over the panel's content without hiding
+    // it entirely.
+    constexpr float miniHoverDim = 0.45f;
 }
 
 } // namespace omix
