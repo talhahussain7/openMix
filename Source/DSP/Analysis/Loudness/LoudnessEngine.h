@@ -67,8 +67,17 @@ public:
 
         gatingBlocks.clear();
         gatingBlocks.reserve (36000);        // ~1 hour at one block per 100 ms
+        gatingLoudness.clear();
+        gatingLoudness.reserve (36000);
         shortTermHistory.clear();
         shortTermHistory.reserve (36000);
+        shortTermLoudness.clear();
+        shortTermLoudness.reserve (36000);
+
+        absoluteGateSum = 0.0;
+        absoluteGateCount = 0;
+        rangeGateSum = 0.0;
+        rangeGateCount = 0;
 
         // 4× oversampling for true peak (spec §3). JUCE's half-band equiripple
         // pair rather than the exact FIR table of BS.1770-4 Annex 2 — the same
@@ -248,16 +257,40 @@ private:
 
             // The same 400 ms window, taken every 100 ms, is the gating block
             // series the integrated measurement runs over.
+            const auto loudness = blockLoudness (energy);
             gatingBlocks.push_back (energy);
+            gatingLoudness.push_back (loudness);
+
+            // The absolute-gate pass never changes once a block is added -
+            // a block's own loudness is fixed - so the running sum/count
+            // below replaces what would otherwise be a rescan of the whole
+            // (session-length, unbounded) gatingBlocks history every 100 ms.
+            constexpr double absoluteGate = -70.0;
+            if (loudness > absoluteGate)
+            {
+                absoluteGateSum += energy;
+                ++absoluteGateCount;
+            }
+
             updateIntegrated();
         }
 
         if (subBlocksFilled >= shortTermSubBlocks)
         {
             const auto energy = windowEnergy (shortTermSubBlocks);
-            result.shortTermLufs = (float) blockLoudness (energy);
+            const auto loudness = blockLoudness (energy);
+            result.shortTermLufs = (float) loudness;
 
             shortTermHistory.push_back (energy);
+            shortTermLoudness.push_back (loudness);
+
+            constexpr double rangeAbsoluteGate = -70.0;
+            if (loudness > rangeAbsoluteGate)
+            {
+                rangeGateSum += energy;
+                ++rangeGateCount;
+            }
+
             result.loudnessRange = (float) computeLoudnessRange();
         }
 
@@ -270,36 +303,29 @@ private:
     {
         constexpr double absoluteGate = -70.0;
 
-        double sum = 0.0;
-        int count = 0;
-
-        for (const auto energy : gatingBlocks)
-        {
-            if (blockLoudness (energy) > absoluteGate)
-            {
-                sum += energy;
-                ++count;
-            }
-        }
-
-        if (count == 0)
+        if (absoluteGateCount == 0)
         {
             result.integratedLufs = silence;
             return;
         }
 
-        const auto relativeGate = blockLoudness (sum / count) - 10.0;
+        const auto relativeGate = blockLoudness (absoluteGateSum / absoluteGateCount) - 10.0;
 
+        // The relative gate moves every block, so which blocks pass it can't
+        // be tracked incrementally the way the absolute-gate pass above is -
+        // this still rescans the full history. Cached loudness at least
+        // skips a log10 per block; a bucketed/histogram gate would be the
+        // next step if this shows up in a profile.
         double gatedSum = 0.0;
         int gatedCount = 0;
 
-        for (const auto energy : gatingBlocks)
+        for (size_t i = 0; i < gatingBlocks.size(); ++i)
         {
-            const auto loudness = blockLoudness (energy);
+            const auto loudness = gatingLoudness[i];
 
             if (loudness > absoluteGate && loudness > relativeGate)
             {
-                gatedSum += energy;
+                gatedSum += gatingBlocks[i];
                 ++gatedCount;
             }
         }
@@ -317,28 +343,24 @@ private:
     {
         constexpr double absoluteGate = -70.0;
 
-        double sum = 0.0;
-        int count = 0;
-
-        for (const auto energy : shortTermHistory)
-        {
-            if (blockLoudness (energy) > absoluteGate)
-            {
-                sum += energy;
-                ++count;
-            }
-        }
-
-        if (count == 0)
+        // Absolute-gate membership is fixed per block, same reasoning as
+        // updateIntegrated()'s running sum, so this is O(1) rather than a
+        // rescan of the whole (session-length) shortTermHistory.
+        if (rangeGateCount == 0)
             return 0.0;
 
-        const auto relativeGate = blockLoudness (sum / count) - 20.0;
+        const auto relativeGate = blockLoudness (rangeGateSum / rangeGateCount) - 20.0;
 
+        // The relative gate still needs a full pass to know which blocks
+        // pass it, and the percentile needs a full sort - both O(n) with
+        // session length. Cached loudness at least skips the log10 per
+        // block; an order-statistics structure would be the next step if
+        // this shows up in a profile.
         percentileScratch.clear();
 
-        for (const auto energy : shortTermHistory)
+        for (size_t i = 0; i < shortTermHistory.size(); ++i)
         {
-            const auto loudness = blockLoudness (energy);
+            const auto loudness = shortTermLoudness[i];
 
             if (loudness > absoluteGate && loudness > relativeGate)
                 percentileScratch.push_back (loudness);
@@ -424,6 +446,10 @@ private:
     std::vector<double> rawRing, rawPeakRing;         // 1 s, unweighted, for crest
 
     std::vector<double> gatingBlocks, shortTermHistory, percentileScratch;
+    std::vector<double> gatingLoudness, shortTermLoudness; // cached blockLoudness() per entry above
+
+    double absoluteGateSum = 0.0; int absoluteGateCount = 0; // running first pass, updateIntegrated()
+    double rangeGateSum = 0.0;    int rangeGateCount = 0;    // running first pass, computeLoudnessRange()
 
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
 

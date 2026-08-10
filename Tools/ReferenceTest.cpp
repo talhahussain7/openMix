@@ -189,6 +189,73 @@ int main()
         check (endPeak == 0.0f, "switching back to the mix leaves the reference behind");
     }
 
+    {
+        // LUFS MATCH one-shot calibration (ticket "LUFS MATCH one-shot
+        // calibration"): triggering it against a steady tone should
+        // converge in a single feedback correction, since a fixed dB gain
+        // shifts a steady signal's own loudness by exactly that many dB -
+        // matchedGainDb + (mixLufs - (Lu + matchedGainDb)) cancels the
+        // running estimate and lands directly on mixLufs - Lu.
+        player.setActiveSlot (0);
+        player.setReferenceSelected (true);
+        render (player, 20);   // let the A/B crossfade fully settle first
+
+        const auto autoGainDb = player.getSlotStatus (0).gainDb;
+
+        // The clip's own unity-buffer loudness, backed out from the load-time
+        // auto match (matchTargetLufs - autoGainDb), was established as
+        // loudness-bound rather than peak-bound by the "gain match
+        // attenuates a hot reference" check above, so this holds exactly.
+        constexpr float mixTargetLufs = -10.0f;   // louder than the -14 LUFS auto-match target
+
+        player.beginLufsMatchCalibration();
+
+        const auto blocksPerSecond = (int) std::ceil (sessionRate / blockSize);
+        juce::AudioBuffer<float> block (2, blockSize);
+
+        // 5 s of both sides "playing" - comfortably past the 3 s window, so
+        // the calibration has time to sample, correct, and finish.
+        for (int b = 0; b < blocksPerSecond * 5; ++b)
+        {
+            player.setMixShortTermLufs (mixTargetLufs);
+            block.clear();
+            player.process (block);
+        }
+
+        check (player.getLufsMatchStatus (0) == omix::ReferencePlayer::LufsMatchStatus::applied,
+               "the measurement window ends in the applied state");
+        check (player.hasManualGain (0),
+               "the calibrated offset is written through the same path as a manual gain");
+
+        const auto calibratedDb = player.getSlotStatus (0).gainDb;
+        const auto expectedDb = mixTargetLufs - omix::ReferencePlayer::matchTargetLufs + autoGainDb;
+
+        check (std::abs (calibratedDb - expectedDb) < 1.0f,
+               "calibration converges to the expected fixed gain: " + juce::String (calibratedDb, 2)
+                   + " dB (expected " + juce::String (expectedDb, 2) + " dB)");
+
+        // No further drift: even if the "mix" gets louder still, once the
+        // window has closed nothing keeps adjusting the gain automatically.
+        for (int b = 0; b < blocksPerSecond * 3; ++b)
+        {
+            player.setMixShortTermLufs (mixTargetLufs + 6.0f);
+            block.clear();
+            player.process (block);
+        }
+
+        check (std::abs (player.getSlotStatus (0).gainDb - calibratedDb) < 0.01f,
+               "no further drift once the measurement window has ended");
+
+        // A manual gain set afterwards overrides the calibrated value,
+        // exactly as manual gain already overrides the load-time auto match.
+        player.setManualGain (0, -2.0f);
+
+        check (std::abs (player.getSlotStatus (0).gainDb - (-2.0f)) < 0.01f,
+               "a manual gain set after calibration overrides it");
+        check (player.getLufsMatchStatus (0) == omix::ReferencePlayer::LufsMatchStatus::idle,
+               "the manual override afterwards clears the calibration's applied status");
+    }
+
     std::printf ("\n%s\n", failures == 0
                                 ? "all reference checks passed"
                                 : (juce::String (failures) + " reference check(s) failed").toRawUTF8());

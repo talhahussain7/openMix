@@ -106,6 +106,7 @@ target_include_directories(openMix PRIVATE
     Source/DSP/Analysis
     Source/DSP/Analysis/Loudness
     Source/DSP/Analysis/Spectrum
+    Source/DSP/Analysis/Alignment
     Source/DSP/Analysis/Stereo
     Source/DSP/Analysis/Waveform
     Source/DSP/Common
@@ -221,6 +222,7 @@ target_include_directories(editorShot PRIVATE
     Source/DSP/Analysis
     Source/DSP/Analysis/Loudness
     Source/DSP/Analysis/Spectrum
+    Source/DSP/Analysis/Alignment
     Source/DSP/Analysis/Stereo
     Source/DSP/Analysis/Waveform
     Source/DSP/Common
@@ -326,6 +328,29 @@ target_link_libraries(stereoTest
         juce::juce_recommended_warning_flags)
 
 # ==============================================================================
+# alignmentTest - AlignmentEngine checks (ticket "LINK: cross-correlation
+# alignment"): a known time-shifted correlated copy recovers the shift within
+# tolerance; uncorrelated/different-song material reports low confidence.
+juce_add_console_app(alignmentTest PRODUCT_NAME "alignmentTest")
+
+target_sources(alignmentTest PRIVATE Tools/AlignmentTest.cpp)
+
+target_compile_definitions(alignmentTest PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_STANDALONE_APPLICATION=1
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_REPORT_APP_USAGE=0)
+
+target_link_libraries(alignmentTest
+    PRIVATE
+        juce::juce_audio_basics
+        juce::juce_dsp
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+
+# ==============================================================================
 # waveformTest - WaveformEngine checks (spec §8): trigger alignment, the
 # free-running fallback, and transient survival through the min/max reduction.
 juce_add_console_app(waveformTest PRODUCT_NAME "waveformTest")
@@ -350,6 +375,7 @@ enable_testing()
 add_test(NAME spectrum COMMAND spectrumTest)
 add_test(NAME loudness COMMAND loudnessTest)
 add_test(NAME stereo COMMAND stereoTest)
+add_test(NAME alignment COMMAND alignmentTest)
 add_test(NAME waveform COMMAND waveformTest)
 
 # ==============================================================================

@@ -53,7 +53,11 @@ public:
     static constexpr float manualGainMinDb = -24.0f;
     static constexpr float manualGainMaxDb =  24.0f;
 
-    /** LUFS MATCH re-measures and ramps once a second, never a hard jump. */
+    /** LUFS MATCH is a one-shot calibration: triggering it opens a bounded
+        measurement window, sampled every lufsMatchIntervalSeconds while both
+        the mix and the reference are playing, and the converged offset is
+        written once as a fixed gain when the window ends. */
+    static constexpr double lufsMatchWindowSeconds = 3.0;
     static constexpr double lufsMatchIntervalSeconds = 1.0;
     static constexpr double gainRampSeconds = 0.2;
 
@@ -177,18 +181,27 @@ public:
     int getActiveSlot() const noexcept { return activeSlot.load (std::memory_order_relaxed); }
 
     //== Manual gain override (ticket: -24..+24 dB, overrides both auto modes) ==
+    /** Also the path a completed LUFS MATCH calibration writes through (see
+        updateGain()) - which is what makes "manual overrides everything"
+        hold with no special-casing for the calibrated value. Called again
+        afterwards, directly (e.g. a GAIN drag), it clears that slot's
+        "applied" calibration status back to idle: the value is still a plain
+        manual gain from here, so the control shouldn't keep claiming credit
+        for the number that's no longer its own. */
     void setManualGain (int slotIndex, float gainDb) noexcept
     {
         jassert (juce::isPositiveAndBelow (slotIndex, numSlots));
         manualGainDbValue[(size_t) slotIndex].store (juce::jlimit (manualGainMinDb, manualGainMaxDb, gainDb),
                                                       std::memory_order_relaxed);
         manualGainSet[(size_t) slotIndex].store (true, std::memory_order_relaxed);
+        lufsMatchStatus[(size_t) slotIndex].store ((int) LufsMatchStatus::idle, std::memory_order_relaxed);
     }
 
     void clearManualGain (int slotIndex) noexcept
     {
         jassert (juce::isPositiveAndBelow (slotIndex, numSlots));
         manualGainSet[(size_t) slotIndex].store (false, std::memory_order_relaxed);
+        lufsMatchStatus[(size_t) slotIndex].store ((int) LufsMatchStatus::idle, std::memory_order_relaxed);
     }
 
     bool hasManualGain (int slotIndex) const noexcept
@@ -196,13 +209,29 @@ public:
         return manualGainSet[(size_t) slotIndex].load (std::memory_order_relaxed);
     }
 
-    //== LUFS MATCH: reference short-term LUFS tracks the mix's, ramped =========
-    void setLufsMatchEnabled (bool shouldMatch) noexcept
+    //== LUFS MATCH: one-shot calibration, applied through setManualGain =======
+    /** Idle/available: no calibration in flight, control is a plain trigger.
+        Measuring: a calibration window is open, sampling short-term LUFS.
+        Applied: the window ended and its offset was written as a fixed gain
+        (indistinguishable from a manually dialed-in one from here on, other
+        than how the control reports it got there). */
+    enum class LufsMatchStatus { idle, measuring, applied };
+
+    /** Starts (or restarts) a bounded measurement window on whichever slot is
+        currently playing. Always available — re-triggering mid-measurement or
+        after a previous calibration just starts over and overwrites whatever
+        fixed gain was there before. Consumed on the audio thread, so the
+        window actually opens on the next processed block. */
+    void beginLufsMatchCalibration() noexcept
     {
-        lufsMatchEnabled.store (shouldMatch, std::memory_order_relaxed);
+        lufsMatchTriggered.store (true, std::memory_order_relaxed);
     }
 
-    bool isLufsMatchEnabled() const noexcept { return lufsMatchEnabled.load (std::memory_order_relaxed); }
+    LufsMatchStatus getLufsMatchStatus (int slotIndex) const noexcept
+    {
+        jassert (juce::isPositiveAndBelow (slotIndex, numSlots));
+        return (LufsMatchStatus) lufsMatchStatus[(size_t) slotIndex].load (std::memory_order_relaxed);
+    }
 
     /** Fed once per block from the processor's analysis snapshot; only read
         once a second, on the audio thread, to steer the match. */
@@ -289,6 +318,44 @@ public:
         return activePlayheadSeconds.load (std::memory_order_relaxed);
     }
 
+    /** The active slot's raw decoded audio, for LINK's alignment engine to
+        correlate against - message thread only, null while nothing is
+        loaded. The clip's buffer never mutates after decodeAndMatch(), so
+        aliasing a shared_ptr onto it (keeping the owning Clip::Ptr alive
+        through a no-op deleter) is safe to hand to the analysis thread,
+        which only ever reads it once, when it picks up the request. */
+    std::shared_ptr<const juce::AudioBuffer<float>> getActiveReferenceAudioBuffer() const
+    {
+        JUCE_ASSERT_MESSAGE_THREAD
+
+        Clip::Ptr clip = slots[(size_t) getActiveSlot()].clip;
+        if (clip == nullptr)
+            return nullptr;
+
+        std::shared_ptr<Clip> keepAlive (clip.get(), [clip] (Clip*) mutable { juce::ignoreUnused (clip); });
+        return std::shared_ptr<const juce::AudioBuffer<float>> (keepAlive, &clip->buffer);
+    }
+
+    //== LINK alignment lock (ticket "LINK: cross-correlation alignment") ======
+    /** Set from the message thread once the alignment engine's pass
+        completes with a confident match: from then on, the reference's
+        playback position is recomputed from the DAW transport every block
+        (transport seconds + offsetSeconds, wrapped into the clip) instead
+        of just seeking once when A/B first switches to B - the same
+        "current timeline position mapped into the clip" idea the time-
+        aligned A/B seek below already uses, just applied continuously and
+        offset by the alignment result rather than assuming the reference
+        starts at the transport's raw position. Disengaging LINK, or a
+        failed alignment pass, clears it back to the plain edge-triggered
+        A/B seek. */
+    void setAlignmentLock (bool locked, double offsetSecondsIn = 0.0) noexcept
+    {
+        alignmentLocked.store (locked, std::memory_order_relaxed);
+        alignmentOffsetSeconds.store (offsetSecondsIn, std::memory_order_relaxed);
+    }
+
+    bool isAlignmentLocked() const noexcept { return alignmentLocked.load (std::memory_order_relaxed); }
+
     //== Audio thread ==========================================================
     /** Replaces the host's audio with the reference while B is selected,
         crossfading between the two. Never allocates.
@@ -316,7 +383,6 @@ public:
                                ? manualGainDbValue[(size_t) idx].load (std::memory_order_relaxed)
                                : (playing != nullptr ? playing->autoGainDb : 0.0f);
             matchedGainDb = currentGainDb;
-            secondsSinceMatch = 0.0;
             activeGainValid.store (false, std::memory_order_relaxed);
         }
         else
@@ -335,12 +401,29 @@ public:
         const auto target = (playing != nullptr && referenceSelected.load (std::memory_order_relaxed)
                                  && transportAllowsPlayback) ? 1.0f : 0.0f;
 
+        // LINK alignment lock: once an alignment pass has found a confident
+        // match, the reference's position is recomputed from the transport
+        // every block rather than seeked once - moving the DAW playhead
+        // moves the reference with it, continuously, for as long as LINK
+        // stays engaged and locked.
+        if (alignmentLocked.load (std::memory_order_relaxed) && transport.hasPlayhead && playing != nullptr)
+        {
+            const auto length = playing->buffer.getNumSamples();
+
+            if (length > 0)
+            {
+                const auto offsetSeconds = alignmentOffsetSeconds.load (std::memory_order_relaxed);
+                const auto samplePos = (juce::int64) ((transport.timeInSeconds + offsetSeconds) * sampleRate);
+                position = (int) (((samplePos % length) + length) % length);
+            }
+        }
         // Time-aligned A/B (spec §4): the moment the switch moves from mix
         // to reference, seek to the host's current timeline position rather
         // than carrying on from wherever this clip last played, so it lands
         // on the same bar as the mix. Only meaningful with a real playhead
-        // to read a position from.
-        if (target > 0.5f && ! wasTargetingReference && transport.hasPlayhead && playing != nullptr)
+        // to read a position from. Skipped while the alignment lock above is
+        // already driving position every block.
+        else if (target > 0.5f && ! wasTargetingReference && transport.hasPlayhead && playing != nullptr)
         {
             const auto length = playing->buffer.getNumSamples();
 
@@ -364,7 +447,11 @@ public:
         if (! monitoring && ! analysing)
             return;
 
-        updateGain (numSamples);
+        // LUFS MATCH calibration (spec: bounded measurement window) only
+        // advances while both sides of the comparison are actually playing:
+        // the mix per the host transport, the reference per the A/B switch
+        // being fully on it (not mid-crossfade in either direction).
+        updateGain (numSamples, transportAllowsPlayback, target > 0.5f);
         renderReference (numSamples);
         referenceRendered = playing != nullptr;
 
@@ -611,39 +698,65 @@ private:
     }
 
     //== Audio thread ==========================================================
-    /** Priority: manual override, then LUFS MATCH, then the load-time auto
-        match — ramped over gainRampSeconds so nothing jumps. */
-    void updateGain (int numSamples)
+    /** Priority: manual override (which is also where a completed LUFS MATCH
+        calibration lands), then the load-time auto match — ramped over
+        gainRampSeconds so nothing jumps. A LUFS MATCH calibration in flight
+        is handled first: it only ever *computes* a value it later writes
+        through setManualGain(), so it needs no branch of its own in the
+        target selection below. */
+    void updateGain (int numSamples, bool mixPlaying, bool referencePlaying)
     {
         // Defensive: only the write-side setter (setActiveSlot) asserts the
         // index is in range. Clamp here too so a bad write, or a future
         // change to numSlots, can't index out of range from the audio thread.
         const auto idx = juce::jlimit (0, numSlots - 1, playingSlotIndex);
 
-        secondsSinceMatch += (double) numSamples / sampleRate;
-
-        if (secondsSinceMatch >= lufsMatchIntervalSeconds)
+        if (lufsMatchTriggered.exchange (false, std::memory_order_relaxed))
         {
-            secondsSinceMatch = 0.0;
+            lufsMatchSlot = idx;
+            lufsMatchElapsedSeconds = 0.0;
+            matchedGainDb = currentGainDb;
+            lufsMatchStatus[(size_t) idx].store ((int) LufsMatchStatus::measuring, std::memory_order_relaxed);
+        }
 
-            if (lufsMatchEnabled.load (std::memory_order_relaxed) && ! manualGainSet[(size_t) idx].load (std::memory_order_relaxed))
+        if (lufsMatchSlot == idx
+            && (LufsMatchStatus) lufsMatchStatus[(size_t) idx].load (std::memory_order_relaxed) == LufsMatchStatus::measuring)
+        {
+            if (mixPlaying && referencePlaying)
             {
-                const auto refLufs = referenceLoudness.getResult().shortTermLufs;
-                const auto mixLufs = mixShortTermLufs.load (std::memory_order_relaxed);
+                lufsMatchElapsedSeconds += (double) numSamples / sampleRate;
 
-                // Feedback correction: nudge toward the gap measured with the
-                // gain already applied, so it converges without needing a
-                // second, ungained measurement.
-                if (refLufs > LoudnessEngine::silence && mixLufs > LoudnessEngine::silence)
-                    matchedGainDb = juce::jlimit (manualGainMinDb, manualGainMaxDb,
-                                                  matchedGainDb + (mixLufs - refLufs));
+                // shortTermLufs is itself a 3 s sliding window (see
+                // LoudnessEngine), the same length as the whole calibration
+                // window - so it can't usefully be re-sampled mid-window
+                // under a gain that keeps changing; that would just measure
+                // a blend of old and new gain. Take one reading at the end,
+                // under the gain that's been applied the whole window, and
+                // compute a single open-loop correction from it.
+                if (lufsMatchElapsedSeconds >= lufsMatchWindowSeconds)
+                {
+                    const auto refLufs = referenceLoudness.getResult().shortTermLufs;
+                    const auto mixLufs = mixShortTermLufs.load (std::memory_order_relaxed);
+
+                    if (refLufs > LoudnessEngine::silence && mixLufs > LoudnessEngine::silence)
+                    {
+                        matchedGainDb = juce::jlimit (manualGainMinDb, manualGainMaxDb,
+                                                      matchedGainDb + (mixLufs - refLufs));
+                        setManualGain (idx, matchedGainDb);
+                        lufsMatchStatus[(size_t) idx].store ((int) LufsMatchStatus::applied, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        // Not enough valid signal yet - keep the window open
+                        // rather than applying a meaningless correction.
+                        lufsMatchElapsedSeconds = lufsMatchWindowSeconds - lufsMatchIntervalSeconds;
+                    }
+                }
             }
         }
 
         const auto target = manualGainSet[(size_t) idx].load (std::memory_order_relaxed)
                                ? manualGainDbValue[(size_t) idx].load (std::memory_order_relaxed)
-                           : lufsMatchEnabled.load (std::memory_order_relaxed)
-                               ? matchedGainDb
                            : (playing != nullptr ? playing->autoGainDb : 0.0f);
 
         const auto ramp = juce::jlimit (0.0f, 1.0f, (float) ((double) numSamples / (gainRampSeconds * sampleRate)));
@@ -734,7 +847,8 @@ private:
     std::array<std::atomic<bool>, numSlots> manualGainSet {};
     std::array<std::atomic<float>, numSlots> manualGainDbValue {};
 
-    std::atomic<bool> lufsMatchEnabled { false };
+    std::atomic<bool> lufsMatchTriggered { false };
+    std::array<std::atomic<int>, numSlots> lufsMatchStatus {};   // LufsMatchStatus, per slot
     std::atomic<float> mixShortTermLufs { LoudnessEngine::silence };
     std::atomic<float> activeGainDbForUi { 0.0f };
     std::atomic<bool> activeGainValid { false };
@@ -742,6 +856,9 @@ private:
 
     std::atomic<bool> blindEnabled { false };
     std::atomic<int> revealedSlot { -1 };
+
+    std::atomic<bool> alignmentLocked { false };
+    std::atomic<double> alignmentOffsetSeconds { 0.0 };
 
     //== Audio thread only ======================================================
     int playingSlotIndex = -1;
@@ -754,8 +871,9 @@ private:
     bool wasTargetingReference = false;        // edge-detects the mix->reference switch for time-aligned seek
 
     float currentGainDb = 0.0f;                // ramped output gain
-    float matchedGainDb = 0.0f;                // LUFS MATCH's running target
-    double secondsSinceMatch = 0.0;
+    float matchedGainDb = 0.0f;                // LUFS MATCH's running calibration estimate
+    double lufsMatchElapsedSeconds = 0.0;      // playing-time accumulated within the current window
+    int lufsMatchSlot = -1;                    // which slot the in-flight calibration belongs to
     LoudnessEngine referenceLoudness;           // tracks the reference's own short-term LUFS
 
     std::atomic<bool> referenceSelected { false };

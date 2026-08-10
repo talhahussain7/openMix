@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioFifo.h"
+#include "AlignmentEngine.h"
 #include "LoudnessEngine.h"
 #include "SpectrumEngine.h"
 #include "StereoEngine.h"
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 
 namespace omix
 {
@@ -58,6 +60,11 @@ public:
         // One trigger-aligned oscilloscope window, as min/max columns.
         WaveformEngine::Trace waveform;
 
+        // LINK's alignment pass: whether it has finished, whether it found a
+        // confident match, and (when it did) the offset to add to transport
+        // seconds to land on the same moment of the reference.
+        AlignmentEngine::Result alignment;
+
         Snapshot()
         {
             spectrumDb.fill (SpectrumEngine::floorDb);
@@ -82,6 +89,7 @@ public:
         stereo.prepare (sampleRateIn);
         waveform.prepare (sampleRateIn);
         loudness.prepare (sampleRateIn, numChannels, maximumBlockSize);
+        alignment.prepare (sampleRateIn);
 
         referenceSpectrum.prepare (sampleRateIn);
 
@@ -103,6 +111,35 @@ public:
         thread, which is the only thread allowed to touch the engines. */
     void requestReset() noexcept { resetRequested.store (true, std::memory_order_release); workAvailable.signal(); }
 
+    /** Message thread. LINK engaging (with a reference loaded), re-engaging,
+        or a new reference loading while LINK is on all land here: arm one
+        alignment pass against `referenceBuffer`, anchored on the DAW's
+        current transport position. The buffer is handed off behind a
+        shared_ptr rather than copied on this thread - only the analysis
+        thread (inside AlignmentEngine::beginAlignment) actually reads its
+        samples, once, when it picks the request up. */
+    void requestAlignment (std::shared_ptr<const juce::AudioBuffer<float>> referenceBuffer,
+                           double transportSecondsNow) noexcept
+    {
+        {
+            const juce::ScopedLock sl (alignmentRequestLock);
+            pendingAlignmentReference = std::move (referenceBuffer);
+            pendingAlignmentAnchorSeconds = transportSecondsNow;
+        }
+
+        alignmentRequested.store (true, std::memory_order_release);
+        workAvailable.signal();
+    }
+
+    /** Message thread. LINK disengaging: drop any capture in progress rather
+        than let a stale pass finish and report a result nobody asked for
+        anymore. */
+    void cancelAlignment() noexcept
+    {
+        alignmentCancelRequested.store (true, std::memory_order_release);
+        workAvailable.signal();
+    }
+
     // Audio thread. Never allocates, locks or logs. WaitableEvent::signal()
     // is a plain wake-a-waiter call (no allocation), the same idiom JUCE
     // itself uses for audio-thread -> worker-thread hand-off.
@@ -113,10 +150,16 @@ public:
         host's largest block, so the sample count comes in separately. */
     void pushReference (const juce::AudioBuffer<float>& b, int numSamples) { referenceFifo.push (b, numSamples); workAvailable.signal(); }
 
-    // UI thread. Lock-free read of the last published snapshot.
+    // UI thread. Reads the last published snapshot. Locked against publish()
+    // rather than lock-free double-buffered: with only 2 slots, a UI-thread
+    // stall long enough to span two publish() calls would otherwise have the
+    // analysis thread overwrite the slot mid-copy (a torn read). The lock is
+    // held only for the duration of one Snapshot copy, at UI timer rate, so
+    // contention is not a concern.
     Snapshot getSnapshot() const noexcept
     {
-        return snapshots[(size_t) readIndex.load (std::memory_order_acquire)];
+        const juce::ScopedLock sl (snapshotLock);
+        return snapshots[(size_t) readIndex.load (std::memory_order_relaxed)];
     }
 
     //== Analyzer trims (ticket "Analyzer trims and readouts") =================
@@ -135,6 +178,20 @@ public:
     {
         spectrum.setSmoothingFractionOctave (fractionOctave);
         referenceSpectrum.setSmoothingFractionOctave (fractionOctave);
+    }
+
+    //== Oscilloscope timebase (ticket "Oscilloscope: selectable timebase") ====
+    // Message thread. `WaveformEngine`'s own setters are just atomics, so
+    // these are safe to call directly rather than routing through the
+    // analysis thread's queue.
+    void setWaveformTimeBase (WaveformEngine::TimeBase timeBase) noexcept { waveform.setTimeBase (timeBase); }
+    WaveformEngine::TimeBase getWaveformTimeBase() const noexcept { return waveform.getTimeBase(); }
+
+    /** Forwarded every timer tick from the host transport; bar-length time
+        bases read it back to size their window, `fast` ignores it. */
+    void setWaveformTempo (double bpm, int numerator, int denominator) noexcept
+    {
+        waveform.setTempo (bpm, numerator, denominator);
     }
 
 private:
@@ -180,6 +237,24 @@ private:
             if (resetRequested.exchange (false, std::memory_order_acquire))
                 reset();
 
+            if (alignmentCancelRequested.exchange (false, std::memory_order_acquire))
+                alignment.cancel();
+
+            if (alignmentRequested.exchange (false, std::memory_order_acquire))
+            {
+                std::shared_ptr<const juce::AudioBuffer<float>> referenceBuffer;
+                double anchorSeconds = 0.0;
+
+                {
+                    const juce::ScopedLock sl (alignmentRequestLock);
+                    referenceBuffer = pendingAlignmentReference;
+                    anchorSeconds = pendingAlignmentAnchorSeconds;
+                }
+
+                if (referenceBuffer != nullptr)
+                    alignment.beginAlignment (*referenceBuffer, anchorSeconds);
+            }
+
             if (const auto n = inputFifo.pop (drainBuffer, drainBuffer.getNumSamples()); n > 0)
             {
                 input.update (peakDb (drainBuffer, n), (double) n / sampleRate);
@@ -187,6 +262,7 @@ private:
                 stereo.process (drainBuffer, n);
                 waveform.process (drainBuffer, n);
                 loudness.process (drainBuffer, n);
+                alignment.process (drainBuffer, n);
                 drainedAny = true;
             }
 
@@ -232,15 +308,22 @@ private:
         stereo.prepare (sampleRate);
         waveform.prepare (sampleRate);
         loudness.prepare (sampleRate, preparedChannels, preparedBlockSize);
+        alignment.cancel();
         referenceSilentSeconds = referenceTimeoutSeconds;
 
+        const juce::ScopedLock sl (snapshotLock);
         const auto next = 1 - readIndex.load (std::memory_order_relaxed);
         snapshots[(size_t) next] = Snapshot {};
-        readIndex.store (next, std::memory_order_release);
+        readIndex.store (next, std::memory_order_relaxed);
     }
 
     void publish()
     {
+        // Locked for the whole write, not just the index flip: getSnapshot()
+        // holds the same lock for its whole copy, so a slot being read is
+        // never concurrently the slot publish() is about to overwrite.
+        const juce::ScopedLock sl (snapshotLock);
+
         const auto next = 1 - readIndex.load (std::memory_order_relaxed);
         auto& slot = snapshots[(size_t) next];
         slot.inputLevelDb  = input.levelDb;
@@ -254,7 +337,8 @@ private:
         slot.loudness      = loudness.getResult();
         slot.stereo        = stereo.getResult();
         slot.waveform      = waveform.getTrace();
-        readIndex.store (next, std::memory_order_release);
+        slot.alignment     = alignment.getResult();
+        readIndex.store (next, std::memory_order_relaxed);
     }
 
     double sampleRate = 44100.0;
@@ -280,7 +364,15 @@ private:
     LoudnessEngine loudness;  // analysis thread only
     StereoEngine stereo;      // analysis thread only
     WaveformEngine waveform;  // analysis thread only
+    AlignmentEngine alignment; // analysis thread only
 
+    std::atomic<bool> alignmentRequested { false };
+    std::atomic<bool> alignmentCancelRequested { false };
+    juce::CriticalSection alignmentRequestLock;
+    std::shared_ptr<const juce::AudioBuffer<float>> pendingAlignmentReference; // guarded by alignmentRequestLock
+    double pendingAlignmentAnchorSeconds = 0.0;                                // guarded by alignmentRequestLock
+
+    juce::CriticalSection snapshotLock; // guards snapshots[] + readIndex against getSnapshot()'s copy
     std::array<Snapshot, 2> snapshots;
     std::atomic<int> readIndex { 0 };
 

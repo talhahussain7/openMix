@@ -48,10 +48,9 @@ void StereoView::setSnapshot (const AnalysisEngine::Snapshot& snapshot)
 
 void StereoView::rebuildCloud()
 {
-    for (auto& layer : cloudLayers)
-        layer.clear();
+    cloudPoints.clear();
 
-    if (scopeCircle.isEmpty() || stereo.numValidPoints < 2)
+    if (scopeCircle.isEmpty() || stereo.numValidPoints < 1)
         return;
 
     const auto centre = scopeCircle.getCentre();
@@ -62,24 +61,10 @@ void StereoView::rebuildCloud()
         return juce::Point<float> (centre.x + p.x * radius, centre.y + p.y * radius);
     };
 
-    auto previous = toScreen (stereo.points[0]);
+    cloudPoints.reserve ((size_t) stereo.numValidPoints);
 
-    for (int i = 1; i < stereo.numValidPoints; ++i)
-    {
-        const auto point = toScreen (stereo.points[(size_t) i]);
-
-        // Segment length stands in for density: the shorter the hop between
-        // consecutive samples, the longer the trace dwelt there.
-        const auto hop = previous.getDistanceFrom (point);
-        const auto layer = juce::jlimit (0, numDensityLayers - 1,
-                                         numDensityLayers - 1 - (int) (hop / 6.0f));
-
-        auto& path = cloudLayers[(size_t) layer];
-        path.startNewSubPath (previous);
-        path.lineTo (point);
-
-        previous = point;
-    }
+    for (int i = 0; i < stereo.numValidPoints; ++i)
+        cloudPoints.push_back (toScreen (stereo.points[(size_t) i]));
 }
 
 //==============================================================================
@@ -123,16 +108,16 @@ void StereoView::paint (juce::Graphics& g)
             g.drawDashedLine ({ centre.x + d, centre.y - d, centre.x - d, centre.y + d }, dash, 2, 1.0f);
         }
 
-        // The cloud: copper where it is sparse, warming to ember where the
-        // trace is dense (design §6).
-        for (int i = 0; i < numDensityLayers; ++i)
-        {
-            const auto mix = (float) i / (float) (numDensityLayers - 1);
+        // The cloud: each analysis point stamped as its own small filled dot.
+        // No separate density calculation — overlapping, alpha-blended dots
+        // read as brighter where the trace spends more time, purely from
+        // natural overlap (design §6).
+        constexpr float dotRadius = 1.1f;
 
-            g.setColour (palette.dataPrimary.interpolatedWith (palette.ember, mix)
-                                            .withAlpha (0.45f + 0.4f * mix));
-            g.strokePath (cloudLayers[(size_t) i], juce::PathStrokeType (0.8f));
-        }
+        g.setColour (palette.dataPrimary.withAlpha (0.35f));
+
+        for (const auto& point : cloudPoints)
+            g.fillEllipse (point.x - dotRadius, point.y - dotRadius, dotRadius * 2.0f, dotRadius * 2.0f);
 
         auto labels = scopeArea.toFloat().reduced (8.0f, 6.0f).removeFromTop (12.0f);
         const auto labelFont = fonts::readout (9.0f);

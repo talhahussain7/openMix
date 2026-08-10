@@ -18,10 +18,11 @@ namespace omix
 
     Eight named slots, four visible at once with a page flip for the rest and
     a `+` that adds into the first free one. Per-slot GAIN overrides both auto
-    modes; LUFS MATCH keeps the active slot's short-term loudness pinned to
-    the mix's; BLIND withholds slot identity until REVEAL is pressed. The
-    whole thing collapses behind its caret so the footer does not have to
-    carry it open all the time.
+    modes; LUFS MATCH is a one-shot calibration - pressing it briefly measures
+    the active slot against the mix's short-term loudness and writes the
+    result as a fixed gain, the same as dialing GAIN by hand; BLIND withholds
+    slot identity until REVEAL is pressed. The whole thing collapses behind
+    its caret so the footer does not have to carry it open all the time.
 */
 class ReferenceDrawer final : public juce::Component,
                               private juce::Timer
@@ -125,7 +126,10 @@ public:
 
         if (lufsMatchArea.contains (e.getPosition()))
         {
-            player.setLufsMatchEnabled (! player.isLufsMatchEnabled());
+            // One-shot calibration (ticket "LUFS MATCH one-shot calibration"):
+            // always a trigger, never a toggle. Pressing it mid-measurement or
+            // after a previous calibration just starts over.
+            player.beginLufsMatchCalibration();
             repaint (headerRow);
             return;
         }
@@ -233,7 +237,11 @@ private:
         repaint();
     }
 
-    void timerCallback() override { repaint(); }
+    void timerCallback() override
+    {
+        blink = ! blink;   // measuring state pulses on the LUFS MATCH button
+        repaint();
+    }
 
     void paintHeaderRow (juce::Graphics& g, juce::Rectangle<int> area)
     {
@@ -276,9 +284,18 @@ private:
 
         row.removeFromRight (6.0f);
         lufsMatchArea = row.removeFromRight (100.0f).toNearestInt();
-        materials::drawButton (g, lufsMatchArea.toFloat(), palette, player.isLufsMatchEnabled(), false, false, radius::control);
-        materials::drawEngravedText (g, "LUFS MATCH", lufsMatchArea.toFloat(), fonts::controlLabel (10.0f),
-                                     player.isLufsMatchEnabled() ? palette.graphite900 : palette.slate300,
+
+        const auto lufsStatus = player.getLufsMatchStatus (player.getActiveSlot());
+        const auto measuring = lufsStatus == ReferencePlayer::LufsMatchStatus::measuring;
+        const auto applied = lufsStatus == ReferencePlayer::LufsMatchStatus::applied;
+
+        // Idle/available: plain button. Measuring: lit, pulsing via the timer-
+        // driven repaint already running for slot metadata. Applied: lit,
+        // steady - same visual language as any other engaged control, since
+        // the calibrated gain now behaves exactly like a manual one.
+        materials::drawButton (g, lufsMatchArea.toFloat(), palette, applied || (measuring && blink), false, false, radius::control);
+        materials::drawEngravedText (g, measuring ? "MEASURING…" : "LUFS MATCH", lufsMatchArea.toFloat(), fonts::controlLabel (10.0f),
+                                     (applied || (measuring && blink)) ? palette.graphite900 : palette.slate300,
                                      juce::Justification::centred);
     }
 
@@ -323,9 +340,11 @@ private:
         materials::drawEngravedText (g, "GAIN", row.removeFromLeft (60.0f), fonts::controlLabel (10.0f),
                                      palette.slate300, juce::Justification::centredLeft);
 
-        const auto source = player.hasManualGain (activeSlot) ? "MANUAL"
-                           : player.isLufsMatchEnabled()       ? "LUFS MATCH"
-                                                                : "AUTO";
+        const auto lufsStatus = player.getLufsMatchStatus (activeSlot);
+        const auto source = lufsStatus == ReferencePlayer::LufsMatchStatus::measuring ? "MEASURING"
+                           : lufsStatus == ReferencePlayer::LufsMatchStatus::applied   ? "LUFS MATCH"
+                           : player.hasManualGain (activeSlot)                         ? "MANUAL"
+                                                                                        : "AUTO";
         materials::drawEngravedText (g, source, row, fonts::controlLabel (9.0f),
                                      palette.slate300, juce::Justification::centredLeft);
 
@@ -345,6 +364,7 @@ private:
 
     bool open = false;
     int pageStart = 0;
+    bool blink = false;   // 15 Hz timer-driven pulse for the LUFS MATCH measuring state
 
     juce::Rectangle<int> headerRow, gainRow, gainValueArea;
     juce::Rectangle<int> caretArea, lufsMatchArea, blindArea, revealArea, pageButtonArea, addButtonArea;

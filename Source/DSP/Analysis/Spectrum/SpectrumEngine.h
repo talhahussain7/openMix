@@ -103,13 +103,11 @@ public:
         samplesSinceFft = 0;
 
         window.resize ((size_t) fftSize);
+        juce::dsp::WindowingFunction<float>::fillWindowingTables (window.data(), (size_t) fftSize,
+                                                                    juce::dsp::WindowingFunction<float>::hann, false);
         windowSum = 0.0f;
-        for (int n = 0; n < fftSize; ++n)
-        {
-            window[(size_t) n] = 0.5f * (1.0f - std::cos (juce::MathConstants<float>::twoPi
-                                                            * (float) n / (float) (fftSize - 1)));
-            windowSum += window[(size_t) n];
-        }
+        for (const auto w : window)
+            windowSum += w;
 
         // Each display point owns the FFT bins whose frequencies fall inside its
         // half-geometric-step neighbourhood. Below a few hundred Hz that is a

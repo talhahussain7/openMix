@@ -5,6 +5,8 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
+#include <vector>
+
 namespace omix
 {
 
@@ -49,11 +51,10 @@ private:
     Palette palette;
     bool bypassed = false;
 
-    // Density buckets, coolest first. A segment joining two points that landed
-    // close together means the trace passed slowly through there, which is
-    // where the cloud is dense - those warm towards ember (design §6).
-    static constexpr int numDensityLayers = 4;
-    std::array<juce::Path, numDensityLayers> cloudLayers;
+    // Each analysis point stamped as its own screen-space position. Density
+    // reads visually through natural overlap of alpha-blended dots when
+    // painted, rather than a separate density calculation (design §6).
+    std::vector<juce::Point<float>> cloudPoints;
 
     StereoEngine::Result stereo;
 

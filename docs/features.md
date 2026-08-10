@@ -25,8 +25,8 @@
 ## Reference engine
 
 - 8 named reference slots, 4 visible + overflow, `+` to add
-- Auto gain-match to −10 dB on import, manual GAIN override
-- LUFS MATCH toggle for level-blind A/B
+- Auto gain-match to −14 LUFS integrated on import (capped under a −10 dBFS peak ceiling), manual GAIN override
+- LUFS MATCH one-shot calibration — measures briefly while mix and reference both play, then applies a fixed gain
 - BLIND A/B mode — source hidden until you commit
 - Large A / B switch, color-coded copper (mix) / cyan (reference)
 - LINK toggle to analyze both spectra at once

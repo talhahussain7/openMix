@@ -35,6 +35,14 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
     addAndMakeVisible (spectrum);
     addAndMakeVisible (waveformView);
     addChildComponent (fullTrackWaveformView);
+
+    // Oscilloscope timebase: the combo box is the source of a user gesture,
+    // the engine on the processor is what actually changes what the trace
+    // shows — same split as CAPTURE CURVE above.
+    waveformView.onTimeBaseChanged = [this] (omix::WaveformEngine::TimeBase timeBase)
+    {
+        processorRef.getAnalysisEngine().setWaveformTimeBase (timeBase);
+    };
     addAndMakeVisible (stereoView);
     addAndMakeVisible (abSwitch);
     addAndMakeVisible (referenceDrawer);
@@ -130,6 +138,11 @@ void OpenMixAudioProcessorEditor::timerCallback()
     // region's seconds from its stored bar position.
     processorRef.getLoopRegions().setTransportInfo (transportInfo);
 
+    // Oscilloscope bar-length time bases size their window from the host's
+    // current tempo/time signature; the fast time base ignores this.
+    processorRef.getAnalysisEngine().setWaveformTempo (transportInfo.bpm, transportInfo.numerator,
+                                                        transportInfo.denominator);
+
     // Slope-tilts-silence fix: gate the spectrum's slope tilt on whether
     // there's an actual signal running, independent of whatever gates the
     // setSnapshot() call below.
@@ -153,12 +166,46 @@ void OpenMixAudioProcessorEditor::timerCallback()
             || status.message != referenceStatus.message || status.gainDb != referenceStatus.gainDb)
     {
         const auto wasLoaded = referenceStatus.loaded;
+        const auto previousName = referenceStatus.name;
         referenceStatus = status;
         abSwitch.setReferenceAvailable (status.loaded);
         spectrum.setReferenceName (status.loaded ? status.name : juce::String());
 
         if (status.loaded != wasLoaded)
             updateWaveformPaneMode();
+
+        // Loading a new reference while LINK is on re-runs alignment rather
+        // than leaving it locked to whatever the previous clip's offset was.
+        if (linkEnabled && status.loaded && (! wasLoaded || status.name != previousName))
+            triggerAlignment();
+    }
+
+    // Poll the alignment engine's latest pass: once it reports complete,
+    // lock (or fail to lock) transport-following exactly once per pass
+    // rather than every timer tick.
+    if (alignmentPending)
+    {
+        if (const auto alignmentResult = processorRef.getAnalysisEngine().getSnapshot().alignment;
+            alignmentResult.complete)
+        {
+            alignmentPending = false;
+
+            if (alignmentResult.matchFound)
+            {
+                processorRef.getReferencePlayer().setAlignmentLock (true, alignmentResult.offsetSeconds);
+                alignmentFailed = false;
+            }
+            else
+            {
+                // Failed match: spectrum analysis (enabled above) still runs,
+                // but playback stays unlocked from the transport, and the
+                // footer reports the failure.
+                processorRef.getReferencePlayer().setAlignmentLock (false);
+                alignmentFailed = true;
+            }
+
+            repaint (footerArea);
+        }
     }
 
     // Transport stop resets the analysis rather than freezing it: correlation,
@@ -696,6 +743,18 @@ void OpenMixAudioProcessorEditor::paintFooter (juce::Graphics& g)
         // both curves on screen at once.
         omix::icons::draw (g, omix::icons::Icon::link, link,
                            linkEnabled ? pal.copperBright : pal.slate300, 0.6f);
+
+        // LINK's alignment pass failed to find a confident match: spectrum
+        // linking above still ran, but playback isn't following the
+        // transport - a small warn-colored dot says so without a second
+        // control to remember, same "additive, not a separate readout"
+        // spirit as the rest of LINK.
+        if (linkEnabled && alignmentFailed)
+        {
+            const auto dot = link.removeFromTop (link.getHeight() * 0.34f).removeFromRight (link.getWidth() * 0.34f);
+            g.setColour (pal.correlationWarn);
+            g.fillEllipse (dot.reduced (dot.getWidth() * 0.15f));
+        }
     }
 
     //== Analyzer trims ========================================================
@@ -1295,10 +1354,46 @@ void OpenMixAudioProcessorEditor::setLinkEnabled (bool shouldLink)
 
     // The audio thread has to keep the clip running for there to be anything to
     // analyse, and the scope has to know whether the curve it holds is live.
+    // This is additive to alignment below, not replaced by it - LINK still
+    // gates spectrum comparison exactly as it always has, confident match or not.
     processorRef.getReferencePlayer().setAnalysisEnabled (shouldLink);
     spectrum.setLinkEnabled (shouldLink);
 
+    if (shouldLink)
+        triggerAlignment();
+    else
+    {
+        // Disengaging stops both spectrum linking (above) and transport-
+        // following: drop any capture in progress and unlock playback
+        // position back to the plain A/B seek behavior.
+        processorRef.getAnalysisEngine().cancelAlignment();
+        processorRef.getReferencePlayer().setAlignmentLock (false);
+        alignmentPending = false;
+        alignmentFailed = false;
+    }
+
     repaint (footerArea);
+}
+
+void OpenMixAudioProcessorEditor::triggerAlignment()
+{
+    // LINK with nothing loaded stays a no-op (spec: out of scope to handle
+    // a reference-less LINK any differently than today).
+    if (! linkEnabled || ! processorRef.getReferencePlayer().getStatus().loaded)
+        return;
+
+    auto referenceBuffer = processorRef.getReferencePlayer().getActiveReferenceAudioBuffer();
+    if (referenceBuffer == nullptr)
+        return;
+
+    // Re-engaging LINK or loading a new reference while LINK is on re-runs
+    // alignment rather than reusing a stale offset/lock.
+    processorRef.getReferencePlayer().setAlignmentLock (false);
+    alignmentPending = true;
+    alignmentFailed = false;
+
+    processorRef.getAnalysisEngine().requestAlignment (std::move (referenceBuffer),
+                                                        processorRef.getTransportInfo().timeInSeconds);
 }
 
 void OpenMixAudioProcessorEditor::chooseReferenceFile()

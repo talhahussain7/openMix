@@ -184,6 +184,20 @@ private:
     // second analyser only earns its keep once you are actually comparing.
     bool linkEnabled = false;
 
+    // LINK alignment (ticket "LINK: cross-correlation alignment"). `pending`
+    // is true from the moment LINK arms a pass until the engine reports
+    // complete; `failed` is true once a completed pass came back with no
+    // confident match, so the footer can say alignment didn't succeed
+    // rather than silently leaving playback unlocked. Reset whenever a new
+    // pass is armed.
+    bool alignmentPending = false;
+    bool alignmentFailed = false;
+
+    /** Arms (or re-arms) one alignment pass against the active reference,
+        anchored on the DAW's current transport position. No-op if LINK is
+        off or nothing is loaded. */
+    void triggerAlignment();
+
     // UI timer reads the analysis engine's latest snapshot without blocking
     // it (design: analysis pipeline). Starts at 60 fps and steps down to 30
     // if frame time stays over budget for 2 s running.

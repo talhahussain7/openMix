@@ -6,6 +6,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <deque>
+#include <functional>
 
 namespace omix
 {
@@ -26,6 +27,17 @@ public:
 
     /** UI thread, once per timer tick. */
     void setSnapshot (const AnalysisEngine::Snapshot&);
+
+    /** The timebase control's current selection, so PluginEditor can seed it
+        from (and keep it in sync with) the engine it drives. */
+    void setTimeBase (WaveformEngine::TimeBase, juce::NotificationType = juce::sendNotificationSync);
+    WaveformEngine::TimeBase getTimeBase() const noexcept { return timeBase; }
+
+    /** Fires when the user picks a different entry in the timebase control.
+        The engine itself lives on the processor, not here — same reason
+        SpectrumView's CAPTURE CURVE hands its result back up rather than
+        touching the engine directly. */
+    std::function<void (WaveformEngine::TimeBase)> onTimeBaseChanged;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -55,12 +67,19 @@ private:
     static constexpr double trailIntervalMs = 25.0;
 
     juce::Path buildTrace (const WaveformEngine::Trace&) const;
+    static juce::String labelFor (WaveformEngine::TimeBase);
 
         // A copy, not a reference: setBypassed() swaps it for the dimmed variant
     // while BYPASS is engaged. `livePalette` is the look-and-feel's own.
     const Palette& livePalette;
     Palette palette;
     bool bypassed = false;
+
+    // Timebase control (spec: "The view exposes a control for picking the
+    // timebase"). A combo box rather than a cycling button — four options
+    // read better as a picker than as repeated clicks.
+    juce::ComboBox timeBaseCombo;
+    WaveformEngine::TimeBase timeBase = WaveformEngine::TimeBase::fast;
 
     struct AgedTrace { juce::Path path; double timeMs; };
     std::deque<AgedTrace> trail;   // oldest first
@@ -69,7 +88,7 @@ private:
     juce::Path current;
     bool triggered = false;
 
-    juce::Rectangle<int> headerArea, wellArea, plotArea;
+    juce::Rectangle<int> headerArea, readoutArea, wellArea, plotArea;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WaveformView)
 };
