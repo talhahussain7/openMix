@@ -87,8 +87,10 @@ void OpenMixAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     // LUFS MATCH steers the reference toward the mix's short-term loudness;
     // the snapshot lags by a block or two behind the analysis thread, which
-    // is well inside the 1/s cadence the match itself runs at.
-    referencePlayer.setMixShortTermLufs (analysisEngine.getSnapshot().loudness.shortTermLufs);
+    // is well inside the 1/s cadence the match itself runs at. Reads the
+    // lock-free mirror rather than getSnapshot(), which locks and is
+    // reserved for the UI timer thread.
+    referencePlayer.setMixShortTermLufs (analysisEngine.getShortTermLufsRT());
 
     // Spec §4: read the host transport every block. Individual atomics, not
     // one struct behind a lock the audio thread can't take.

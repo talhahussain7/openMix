@@ -9,7 +9,6 @@ namespace omix
 const std::array<MonitorSection::ModeEntry, MonitorSection::numModes> MonitorSection::modeButtons {{
     { MonitorProcessor::Mode::stereo, "STEREO" },
     { MonitorProcessor::Mode::mono,   "MONO"   },
-    { MonitorProcessor::Mode::mid,    "MID"    },
     { MonitorProcessor::Mode::side,   "SIDE"   }
 }};
 

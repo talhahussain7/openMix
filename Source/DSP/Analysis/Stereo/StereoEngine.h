@@ -43,7 +43,7 @@ public:
 
         float correlation = 0.0f;      // -1..1 over 300 ms
         float bassCorrelation = 0.0f;  // -1..1, below 90 Hz
-        float width = 0.0f;            // side/mid amplitude ratio, 1.0 == neutral
+        float width = 0.0f;            // side/mid amplitude ratio, 1.0 == fully decorrelated (side energy equals mid energy)
     };
 
     void prepare (double sampleRateIn)
@@ -171,13 +171,23 @@ private:
         }
 
         /** Side over mid amplitude. Mid/side energies fall straight out of the
-            same three products: M = (L+R)/2, S = (L-R)/2. */
+            same three products: M = (L+R)/2, S = (L-R)/2.
+
+            Near-total phase cancellation (L≈−R) drives mid toward zero while
+            side stays maximal — the exact case this meter exists to flag. A
+            plain ratio would divide out to 0/0 there, so silence (mid and
+            side both ~0) reads 0, but mid~0 with real side energy clamps to
+            a sentinel far past any ordinarily-wide reading instead of
+            falling through to "no width". */
         float width() const noexcept
         {
             const auto mid  = 0.25f * (ll + rr + 2.0f * lr);
             const auto side = 0.25f * (ll + rr - 2.0f * lr);
 
-            return mid > 1.0e-12f ? std::sqrt (side / mid) : 0.0f;
+            if (mid > 1.0e-12f)
+                return std::sqrt (side / mid);
+
+            return side > 1.0e-12f ? 10.0f : 0.0f;
         }
     };
 

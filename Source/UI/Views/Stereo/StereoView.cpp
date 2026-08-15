@@ -1,6 +1,7 @@
 #include "StereoView.h"
 
 #include "Fonts.h"
+#include "IconPaths.h"
 #include "Materials.h"
 
 namespace omix
@@ -25,6 +26,15 @@ namespace
 
 StereoView::StereoView (const Palette& p) : livePalette (p), palette (p)
 {
+    promotable.onBypassedChanged = [this]
+    {
+        palette = promotable.isBypassed() ? livePalette.bypassedDim() : livePalette;
+        repaint();
+    };
+
+    promotable.onPromotedChanged = [this] { resized(); repaint(); };
+
+    promotable.attachTo (*this);
 }
 
 //==============================================================================
@@ -85,27 +95,27 @@ void StereoView::mouseUp (const juce::MouseEvent& e)
     // Only the demoted/mini state promotes on click - the main scope has no
     // existing click behaviour of its own to protect, but early-returning
     // here keeps the two states from ever both firing.
-    if (isMainScope || ! contains (e.getPosition()))
+    if (promotable.isPromoted() || ! contains (e.getPosition()))
         return;
 
-    if (onRequestPromote != nullptr)
-        onRequestPromote();
+    if (promotable.onRequestPromote != nullptr)
+        promotable.onRequestPromote();
 }
 
 void StereoView::mouseEnter (const juce::MouseEvent&)
 {
-    isHovering = true;
+    promotable.setHovering (true);
 
     // Demoted: a plain pointing hand says "clickable to promote" - main
     // scope keeps its normal cursor.
-    setMouseCursor (isMainScope ? juce::MouseCursor::NormalCursor
-                                : juce::MouseCursor::PointingHandCursor);
+    setMouseCursor (promotable.isPromoted() ? juce::MouseCursor::NormalCursor
+                                            : juce::MouseCursor::PointingHandCursor);
     repaint();
 }
 
 void StereoView::mouseExit (const juce::MouseEvent&)
 {
-    isHovering = false;
+    promotable.setHovering (false);
     repaint();
 }
 
@@ -220,7 +230,7 @@ void StereoView::paint (juce::Graphics& g)
     }
 
     //== BASS MONO / WIDTH readouts ===========================================
-    if (isMainScope)
+    if (promotable.isPromoted())
     {
         auto row = readoutArea.toFloat();
         const auto cellWidth = (row.getWidth() - 6.0f) * 0.5f;
@@ -260,17 +270,7 @@ void StereoView::paint (juce::Graphics& g)
     // Demoted-to-mini click affordance: the pointing-hand cursor (see
     // mouseEnter()) plus this hover overlay, together - shown only while
     // hovering so the mini slot isn't permanently dimmed.
-    if (! isMainScope && isHovering)
-    {
-        auto bounds = getLocalBounds().toFloat();
-
-        g.setColour (juce::Colours::black.withAlpha (alpha::miniHoverDim));
-        g.fillRoundedRectangle (bounds, radius::panel);
-
-        materials::drawIlluminatedText (g, "Click to expand", bounds,
-                                        fonts::sectionHeader (12.0f), palette.slate100,
-                                        juce::Justification::centred);
-    }
+    promotable.paintAffordance (g, getLocalBounds(), palette.slate100);
 }
 
 void StereoView::resized()
@@ -280,8 +280,15 @@ void StereoView::resized()
     headerArea = content.removeFromTop (14);
     content.removeFromTop (8);
 
-    readoutArea = content.removeFromBottom (34);
-    content.removeFromBottom (8);
+    if (promotable.isPromoted())
+    {
+        readoutArea = content.removeFromBottom (34);
+        content.removeFromBottom (8);
+    }
+    else
+    {
+        readoutArea = {};
+    }
 
     correlationArea = content.removeFromBottom (26);
     content.removeFromBottom (8);
@@ -292,6 +299,8 @@ void StereoView::resized()
     // Lissajous figure would misreport the phase angles it exists to show.
     const auto side = (float) juce::jmin (scopeArea.getWidth(), scopeArea.getHeight()) - 16.0f;
     scopeCircle = juce::Rectangle<float> (side, side).withCentre (scopeArea.toFloat().getCentre());
+
+    promotable.layOutButton (scopeArea);
 
     rebuildCloud();
 }

@@ -173,6 +173,15 @@ public:
         return snapshots[(size_t) readIndex.load (std::memory_order_relaxed)];
     }
 
+    /** Audio thread. The one scalar processBlock() actually needs (to feed
+        the reference player's loudness match), published lock-free so the
+        audio thread never contends with getSnapshot()'s lock. Updated every
+        publish() alongside the locked snapshot; relaxed order is fine since
+        it's just a meter value read once a block, not a synchronisation
+        point for other data. This is the ONLY accessor safe to call from
+        processBlock — getSnapshot() is UI-timer-rate only. */
+    float getShortTermLufsRT() const noexcept { return shortTermLufsAtomic.load (std::memory_order_relaxed); }
+
     //== Analyzer trims (ticket "Analyzer trims and readouts") =================
     // Message thread. Forwarded straight to the analysis-thread engines,
     // which hold the actual parameters behind atomics - see SpectrumEngine.
@@ -350,6 +359,7 @@ private:
         slot.referenceDb   = referenceSpectrum.getDisplayDb();
         slot.referenceValid = referenceSilentSeconds < referenceTimeoutSeconds;
         slot.loudness      = loudness.getResult();
+        shortTermLufsAtomic.store (slot.loudness.shortTermLufs, std::memory_order_relaxed);
         slot.stereo        = stereo.getResult();
         slot.waveform      = waveform.getTrace();
         slot.referenceStereo   = referenceStereoEngine.getResult();
@@ -394,6 +404,10 @@ private:
     juce::CriticalSection snapshotLock; // guards snapshots[] + readIndex against getSnapshot()'s copy
     std::array<Snapshot, 2> snapshots;
     std::atomic<int> readIndex { 0 };
+
+    // Lock-free mirror of snapshots[].loudness.shortTermLufs, for the audio
+    // thread's processBlock(); written in publish() alongside the locked copy.
+    std::atomic<float> shortTermLufsAtomic { -100.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AnalysisEngine)
 };

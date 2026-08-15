@@ -15,6 +15,14 @@ namespace
 
 WaveformView::WaveformView (const Palette& p) : livePalette (p), palette (p)
 {
+    promotable.onBypassedChanged = [this]
+    {
+        palette = promotable.isBypassed() ? livePalette.bypassedDim() : livePalette;
+        repaint();
+    };
+
+    promotable.onPromotedChanged = [this] { repaint(); };
+
     for (const auto tb : WaveformEngine::allTimeBases)
         timeBaseCombo.addItem (labelFor (tb), 1 + (int) tb);
 
@@ -43,6 +51,8 @@ WaveformView::WaveformView (const Palette& p) : livePalette (p), palette (p)
     };
 
     addAndMakeVisible (timeBaseCombo);
+
+    promotable.attachTo (*this);
 }
 
 //==============================================================================
@@ -163,9 +173,7 @@ void WaveformView::paint (juce::Graphics& g)
     materials::drawPanel (g, getLocalBounds().toFloat(), palette);
 
     {
-        auto header = headerArea.toFloat();
-
-        materials::drawEngravedText (g, "OSCILLOSCOPE", header,
+        materials::drawEngravedText (g, "OSCILLOSCOPE", titleArea.toFloat(),
                                      fonts::sectionHeader (10.0f), palette.slate300,
                                      juce::Justification::centredLeft);
 
@@ -327,17 +335,7 @@ void WaveformView::paint (juce::Graphics& g)
     // Demoted-to-mini click affordance: the pointing-hand cursor (see
     // mouseMove()/mouseEnter()) plus this hover overlay, together - shown
     // only while hovering so the mini slot isn't permanently dimmed.
-    if (! isMainScope && cursorActive)
-    {
-        auto bounds = getLocalBounds().toFloat();
-
-        g.setColour (juce::Colours::black.withAlpha (alpha::miniHoverDim));
-        g.fillRoundedRectangle (bounds, radius::panel);
-
-        materials::drawIlluminatedText (g, "Click to expand", bounds,
-                                        fonts::sectionHeader (12.0f), palette.slate100,
-                                        juce::Justification::centred);
-    }
+    promotable.paintAffordance (g, getLocalBounds(), palette.slate100);
 }
 
 /** Point-in-time dB readout at the hovered column, modeled on
@@ -349,7 +347,7 @@ void WaveformView::paintCursorReadout (juce::Graphics& g)
     // (see the pointing-hand cursor in mouseMove()/mouseEnter()), not an
     // invitation to inspect data in a box too small to hold it - the
     // readout is a main-scope-only feature.
-    if (! isMainScope || ! cursorActive || ! plotArea.contains (cursorPosition.toInt()) || plotArea.isEmpty())
+    if (! promotable.isPromoted() || ! promotable.isHovering() || ! plotArea.contains (cursorPosition.toInt()) || plotArea.isEmpty())
         return;
 
     const auto proportion = juce::jlimit (0.0f, 1.0f,
@@ -425,29 +423,29 @@ void WaveformView::paintCursorReadout (juce::Graphics& g)
 
 void WaveformView::mouseMove (const juce::MouseEvent& e)
 {
-    cursorActive = true;
+    promotable.setHovering (true);
     cursorPosition = e.position;
 
     // Demoted: a plain pointing hand says "clickable to promote" - main
     // scope keeps its normal cursor, since it has no drag affordances of
     // its own to hint at here.
-    setMouseCursor (isMainScope ? juce::MouseCursor::NormalCursor
-                                : juce::MouseCursor::PointingHandCursor);
+    setMouseCursor (promotable.isPromoted() ? juce::MouseCursor::NormalCursor
+                                            : juce::MouseCursor::PointingHandCursor);
     repaint (plotArea);
 }
 
 void WaveformView::mouseEnter (const juce::MouseEvent& e)
 {
-    cursorActive = true;
+    promotable.setHovering (true);
     cursorPosition = e.position;
-    setMouseCursor (isMainScope ? juce::MouseCursor::NormalCursor
-                                : juce::MouseCursor::PointingHandCursor);
+    setMouseCursor (promotable.isPromoted() ? juce::MouseCursor::NormalCursor
+                                            : juce::MouseCursor::PointingHandCursor);
     repaint();
 }
 
 void WaveformView::mouseExit (const juce::MouseEvent&)
 {
-    cursorActive = false;
+    promotable.setHovering (false);
     repaint();
 }
 
@@ -456,11 +454,11 @@ void WaveformView::mouseUp (const juce::MouseEvent& e)
     // Only the demoted/mini state promotes on click - the main scope has no
     // existing click behaviour of its own to protect, but early-returning
     // here keeps the two states from ever both firing.
-    if (isMainScope || ! contains (e.getPosition()))
+    if (promotable.isPromoted() || ! contains (e.getPosition()))
         return;
 
-    if (onRequestPromote != nullptr)
-        onRequestPromote();
+    if (promotable.onRequestPromote != nullptr)
+        promotable.onRequestPromote();
 }
 
 void WaveformView::resized()
@@ -474,6 +472,8 @@ void WaveformView::resized()
     wellArea = content;
     plotArea = wellArea.reduced (6, 8);
 
+    promotable.layOutButton (wellArea);
+
     // Combo box at the header's right edge, wide enough for its own longest
     // native item text ("2 BARS"/"4 BARS"/"8 BARS") without truncating - 68px
     // was too narrow for the combo's own drop-down arrow plus that text.
@@ -482,6 +482,11 @@ void WaveformView::resized()
     timeBaseCombo.setBounds (header.removeFromRight (86).reduced (0, 1));
     header.removeFromRight (6);
     readoutArea = header.removeFromRight (juce::jmax (40, header.getWidth() / 3));
+
+    // OSCILLOSCOPE was drawn across the full (untrimmed) headerArea, so it
+    // ran under the combo box drawn on top of it instead of stopping short -
+    // give the caption only what's left of the row.
+    titleArea = header;
 
     // Geometry built against the old bounds is meaningless now.
     trail.clear();

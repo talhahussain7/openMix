@@ -15,7 +15,10 @@ namespace omix
     FFT analysis for the main analyzer scope (spec §3, "Spectrum").
 
     4096-point FFT, Hann window, 75% overlap (hop 1024), magnitudes grouped
-    into ~360 log-spaced display points spanning 20 Hz – 20 kHz.
+    into 2048 log-spaced display points spanning 20 Hz – 20 kHz - close to the
+    FFT's own 2049 usable bins, so points don't interpolate away narrow
+    peaks/notches the FFT actually resolved (SPAN/FabFilter read at this kind
+    of density by default).
 
     Slope tilt is deliberately *not* applied here. The engine publishes raw
     dBFS per display point; the view adds `slope * log2(f/1000)` when it draws,
@@ -30,7 +33,7 @@ public:
     static constexpr int fftOrder  = 12;
     static constexpr int fftSize   = 1 << fftOrder;
     static constexpr int hopSize   = fftSize / 4;   // 75% overlap
-    static constexpr int numPoints = 360;
+    static constexpr int numPoints = 2048;
 
     static constexpr float minHz = 20.0f;
     static constexpr float maxHz = 20000.0f;
@@ -61,11 +64,22 @@ public:
 
     static float smoothFractionOctaveFor (float proportion) noexcept
     {
+        // Proportion 0 is a true "off" - no fractional-octave smoothing at
+        // all, matching SPAN/FabFilter's raw-resolution default. Without this
+        // check it would fall through to smoothOctaveOptions[0] (1/3 oct),
+        // the *widest* window of the five - pre-softening the curve the
+        // knob's own "off by default" intent (PluginEditor.h) rules out.
+        if (proportion <= 0.0f)
+            return 0.0f;
+
         return 1.0f / (float) smoothOctaveDenominatorFor (proportion);
     }
 
     static juce::String smoothOctaveLabel (float proportion)
     {
+        if (proportion <= 0.0f)
+            return "OFF";
+
         return "1/" + juce::String (smoothOctaveDenominatorFor (proportion)) + " oct";
     }
 
@@ -110,21 +124,45 @@ public:
             windowSum += w;
 
         // Each display point owns the FFT bins whose frequencies fall inside its
-        // half-geometric-step neighbourhood. Below a few hundred Hz that is a
-        // single bin (the FFT is coarser than the display); up top it is dozens.
+        // half-geometric-step neighbourhood. Below a few kHz that neighbourhood
+        // is narrower than one bin (the display is denser than the FFT there);
+        // up top it is dozens of bins. `pointBinIndex` is the point's exact,
+        // continuous bin position, used to interpolate between the two real
+        // bins straddling it whenever its neighbourhood is that degenerate
+        // single-bin case - see performFft(), which is what keeps points that
+        // share a bin from drawing a flat shelf instead of a smooth line.
         const auto halfStep = std::pow (maxHz / minHz, 0.5f / (float) (numPoints - 1));
         const auto binsPerHz = (float) fftSize / (float) sampleRate;
 
         for (int i = 0; i < numPoints; ++i)
         {
             const auto centre = pointFrequency (i);
-            auto lo = juce::roundToInt (centre / halfStep * binsPerHz);
-            auto hi = juce::roundToInt (centre * halfStep * binsPerHz);
+            const auto loExact = centre / halfStep * binsPerHz;
+            const auto hiExact = centre * halfStep * binsPerHz;
 
-            lo = juce::jlimit (1, fftSize / 2 - 1, lo);
-            hi = juce::jlimit (lo, fftSize / 2 - 1, hi);
+            // Branch on the neighbourhood's *continuous* width in bins, not on
+            // whether its two independently-rounded endpoints happen to land
+            // on the same integer. Rounding loExact/hiExact separately used to
+            // decide the branch directly: most sub-one-bin points had both
+            // round to the same bin (interpolate, correct), but right at
+            // certain bin edges the two would round to *adjacent* integers
+            // from float noise alone, even though the true window was still
+            // sub-bin-width - flipping that one point into the multi-bin peak
+            // scan below and reading max(bin, bin+1) instead of a proportional
+            // value, a one-point-wide jump against its still-interpolating
+            // neighbours (ticket: "needle" spikes in the low end vs SPAN).
+            if (hiExact - loExact < 1.0f)
+            {
+                binRanges[(size_t) i] = { -1, -1 };   // sentinel: always interpolate, see performFft()
+            }
+            else
+            {
+                auto lo = juce::jlimit (1, fftSize / 2 - 1, juce::roundToInt (loExact));
+                auto hi = juce::jlimit (lo, fftSize / 2 - 1, juce::roundToInt (hiExact));
+                binRanges[(size_t) i] = { lo, hi };
+            }
 
-            binRanges[(size_t) i] = { lo, hi };
+            pointBinIndex[(size_t) i] = juce::jlimit (1.0f, (float) (fftSize / 2 - 1), centre * binsPerHz);
         }
 
         displayDb.fill (floorDb);
@@ -218,15 +256,38 @@ private:
         for (int i = 0; i < numPoints; ++i)
         {
             const auto [lo, hi] = binRanges[(size_t) i];
+            float magnitude;
 
-            // Peak, not mean, across the bins in the point's range: a mean
-            // buries narrow tones under the noise floor either side of them,
-            // and the top of the display is where a tone matters most.
-            float peak = 0.0f;
-            for (int b = lo; b <= hi; ++b)
-                peak = juce::jmax (peak, fftData[(size_t) b]);
+            if (lo >= 0)
+            {
+                // Several real FFT bins fall inside this point's neighbourhood
+                // (typically above a few kHz, where the display is coarser
+                // than the FFT). Peak, not mean: a mean buries narrow tones
+                // under the noise floor either side of them, and the top of
+                // the display is where a tone matters most.
+                float peak = 0.0f;
+                for (int b = lo; b <= hi; ++b)
+                    peak = juce::jmax (peak, fftData[(size_t) b]);
+                magnitude = peak;
+            }
+            else
+            {
+                // The point's neighbourhood is narrower than one FFT bin
+                // (typically below a few kHz) - several adjacent points share
+                // the same lo==hi bin. Snapping every one of them to that
+                // bin's raw value draws a flat shelf with a vertical riser at
+                // the next bin, not a curve. Interpolating between the two
+                // real bins straddling this point's exact frequency instead
+                // gives each point its own value, the same continuous read
+                // other analyzers (SPAN, FabFilter) show in this range.
+                const auto exact = pointBinIndex[(size_t) i];
+                const auto lowBin = (int) exact;
+                const auto frac = exact - (float) lowBin;
+                const auto highBin = juce::jmin (fftSize / 2 - 1, lowBin + 1);
+                magnitude = juce::jmap (frac, fftData[(size_t) lowBin], fftData[(size_t) highBin]);
+            }
 
-            rawDb[(size_t) i] = juce::Decibels::gainToDecibels (peak * normalise, floorDb);
+            rawDb[(size_t) i] = juce::Decibels::gainToDecibels (magnitude * normalise, floorDb);
         }
 
         const auto smoothedDb = smooth (rawDb, smoothingFractionOctave.load (std::memory_order_relaxed));
@@ -297,6 +358,7 @@ private:
 
     struct BinRange { int lo, hi; };
     std::array<BinRange, numPoints> binRanges {};
+    std::array<float, numPoints> pointBinIndex {};   // exact continuous bin position per point
 
     std::array<float, numPoints> displayDb;
     std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, numPoints> releaseSmoothed;
@@ -305,8 +367,8 @@ private:
     // the message thread, read here on the analysis thread every hop, so
     // they're atomics rather than plain doubles a torn read could catch
     // mid-update.
-    std::atomic<double> averageWindowSeconds { 3.0 };
-    std::atomic<float> smoothingFractionOctave { 1.0f / 12.0f };
+    std::atomic<double> averageWindowSeconds { 1.0 };   // SPAN's own default "Avg Time"
+    std::atomic<float> smoothingFractionOctave { 0.0f };
 
     double pointsPerOctave = 1.0;                    // set in prepare()
     std::array<float, numPoints> averagedDb;

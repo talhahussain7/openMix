@@ -148,6 +148,37 @@ SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, 
     addAndMakeVisible (freezeButton);
     addAndMakeVisible (captureButton);
 
+    // Promoted by default: SpectrumView is the main scope at startup. Set
+    // directly rather than via setPromoted() so this doesn't fire the
+    // GL-attach side effect below before the callbacks are even registered -
+    // GL attachment is deferred to parentHierarchyChanged() regardless.
+    promotable.setPromoted (true);
+    promotable.attachTo (*this);
+
+    promotable.onBypassedChanged = [this] { repaint(); };
+
+    promotable.onPromotedChanged = [this]
+    {
+        // A GL-attached component composites on its own hardware layer above
+        // every plain-painted sibling regardless of z-order (JUCE/OS quirk) -
+        // that is what let this preview paint over the reference drawer while
+        // demoted. Falling back to software painting while demoted fixes the
+        // z-order and costs nothing worth noticing at mini-panel size.
+        if (glContextAttached && ! promotable.isPromoted())
+        {
+            openGLContext.detach();
+            glContextAttached = false;
+        }
+        else if (! glContextAttached && promotable.isPromoted() && isShowing())
+        {
+            openGLContext.attachTo (*this);
+            glContextAttached = true;
+        }
+
+        resized();
+        repaint();
+    };
+
     //== Placement guides (ticket "Placement guides") ======================
     guidesButton.setClickingTogglesState (true);
     guidesButton.setToggleState (guidesEnabled, juce::dontSendNotification);
@@ -513,7 +544,14 @@ void SpectrumView::paintToolbar (juce::Graphics& g)
         return;
     }
 
-    materials::drawEngravedText (g, "SLOPE", row.removeFromLeft (tightToolbar ? 42.0f : 46.0f),
+    if (! promotable.isPromoted())
+        return;
+
+    materials::drawEngravedText (g, "SPECTRUM", row.removeFromLeft (tightToolbar ? 70.0f : 84.0f),
+                                 fonts::sectionHeader (10.0f), activePalette.slate300,
+                                 juce::Justification::centredLeft);
+
+    materials::drawEngravedText (g, "SLOPE", slopeLabelArea.toFloat(),
                                  fonts::controlLabel (9.0f), activePalette.slate300,
                                  juce::Justification::centredLeft);
 
@@ -522,15 +560,6 @@ void SpectrumView::paintToolbar (juce::Graphics& g)
                                     .withWidth (tightToolbar ? 34.0f : 44.0f),
                                  fonts::readout (9.0f), activePalette.slate300,
                                  juce::Justification::centredLeft);
-
-    // The sign-off is the first thing to go: it labels the panel a second
-    // time, and in the tight tier its 160 px is what the controls need.
-    if (! tightToolbar)
-        materials::drawEngravedText (g, "ANALYZE " + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7"))
-                                            + " SPECTRUM",
-                                     row.removeFromRight (160.0f),
-                                     fonts::sectionHeader (10.0f), activePalette.slate300,
-                                     juce::Justification::centredRight);
 }
 
 void SpectrumView::paintLegend (juce::Graphics& g)
@@ -575,7 +604,7 @@ void SpectrumView::paintCursorReadout (juce::Graphics& g)
     // (see the pointing-hand cursor in mouseMove()), not an invitation to
     // inspect data in a box too small to hold it - the readout is a main-
     // scope-only feature.
-    if (! isMainScope || ! cursorActive || ! plotArea.contains (cursorPosition.toInt()))
+    if (! promotable.isPromoted() || ! promotable.isHovering() || ! plotArea.contains (cursorPosition.toInt()))
         return;
 
     const auto hz = frequencyForX (cursorPosition.x);
@@ -692,6 +721,41 @@ void SpectrumView::paintGuideZones (juce::Graphics& g)
         g.drawText (names[(size_t) i],
                     juce::Rectangle<float> (area.getX() + 2.0f, area.getY() + 2.0f, 80.0f, 11.0f),
                     juce::Justification::topLeft, false);
+
+        // While this zone is being dragged, a pill above it gives the exact
+        // frequency and dB span - the box alone only shows the rough shape of
+        // the move. Same "X - Y (middot) A to B dB" convention and dark
+        // floating-box style as the cursor readout in paintCursorReadout().
+        if (on && draggingZone)
+        {
+            const auto zone = guideStore.getSelectedZone();
+            const auto formatHz = [] (float hz)
+            {
+                return hz >= 1000.0f ? juce::String (hz / 1000.0f, 2) + "k" : juce::String (hz, 1);
+            };
+
+            const auto text = formatHz (zone.loHz) + " "
+                             + juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x93")) + " "
+                             + formatHz (zone.hiHz) + " "
+                             + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7")) + " "
+                             + juce::String (juce::roundToInt (zone.loDb)) + " to "
+                             + juce::String (juce::roundToInt (zone.hiDb)) + " dB";
+
+            const auto font = fonts::readout (10.0f);
+            const auto pillWidth = juce::jmax (80.0f, juce::GlyphArrangement::getStringWidth (font, text) + 16.0f);
+            const auto pill = juce::Rectangle<float> (pillWidth, 18.0f)
+                                   .withCentre ({ area.getCentreX(), area.getY() - 14.0f })
+                                   .constrainedWithin (plotArea.toFloat());
+
+            g.setColour (juce::Colour::fromFloatRGBA (0.04f, 0.05f, 0.06f, 0.88f));
+            g.fillRoundedRectangle (pill, 3.0f);
+            g.setColour (activePalette.grid);
+            g.drawRoundedRectangle (pill.reduced (0.5f), 3.0f, 1.0f);
+
+            g.setColour (activePalette.slate100);
+            g.setFont (font);
+            g.drawText (text, pill, juce::Justification::centred, false);
+        }
     }
 }
 
@@ -766,7 +830,7 @@ void SpectrumView::paintScopeWell (juce::Graphics& g)
         g.fillPath (referenceFill);
 
         g.setColour (activePalette.dataReference);
-        g.strokePath (referenceStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved,
+        g.strokePath (referenceStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::mitered,
                                                              juce::PathStrokeType::rounded));
     }
 
@@ -785,7 +849,7 @@ void SpectrumView::paintScopeWell (juce::Graphics& g)
     g.fillPath (curveFill);
 
     g.setColour (activePalette.dataPrimary);
-    g.strokePath (curveStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved,
+    g.strokePath (curveStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::mitered,
                                                      juce::PathStrokeType::rounded));
 
     // Band-focus spotlight (ticket "Band isolation" follow-up): while a band
@@ -916,7 +980,7 @@ void SpectrumView::paint (juce::Graphics& g)
     // Bypassed: desaturated and dimmed exactly as the mock's workspace filter
     // does (html bypassFilter, saturate(.12) brightness(.72)) - computed once
     // per paint rather than per draw call.
-    activePalette = bypassed ? palette.bypassedDim() : palette;
+    activePalette = promotable.isBypassed() ? palette.bypassedDim() : palette;
 
     materials::drawPanel (g, getLocalBounds().toFloat(), activePalette);
 
@@ -927,17 +991,7 @@ void SpectrumView::paint (juce::Graphics& g)
     // Demoted-to-mini click affordance: the pointing-hand cursor (see
     // mouseMove()) plus this hover overlay, together - shown only while
     // hovering so the mini slot isn't permanently dimmed.
-    if (! isMainScope && cursorActive)
-    {
-        auto bounds = getLocalBounds().toFloat();
-
-        g.setColour (juce::Colours::black.withAlpha (alpha::miniHoverDim));
-        g.fillRoundedRectangle (bounds, radius::panel);
-
-        materials::drawIlluminatedText (g, "Click to expand", bounds,
-                                        fonts::sectionHeader (12.0f), activePalette.slate100,
-                                        juce::Justification::centred);
-    }
+    promotable.paintAffordance (g, getLocalBounds(), activePalette.slate100);
 }
 
 //==============================================================================
@@ -945,14 +999,27 @@ void SpectrumView::layOutWells()
 {
     auto content = getLocalBounds().reduced (12, 10);
 
-    toolbarArea = content.removeFromTop (26);
-    content.removeFromTop (8);
+    // paintToolbar() only draws something in this strip when narrow (the
+    // "SPECTRUM" caption) or when this is the promoted main scope (the full
+    // SLOPE/dB-oct/AVG-INST/CAPTURE row) - a demoted mini slot that isn't
+    // narrow (e.g. the default-size lower-row waveform/stereo slot, ~570 px
+    // wide) paints nothing there, so reserving the row just left a blank
+    // strip and starved the well of that height.
+    if (narrow || promotable.isPromoted())
+    {
+        toolbarArea = content.removeFromTop (26);
+        content.removeFromTop (8);
+    }
+    else
+    {
+        toolbarArea = {};
+    }
 
     // PLACEMENT needs room for the element stepper, genre combo and SAVE
     // GUIDE SET (~600 px) that a narrow/compact width cannot offer - the mock
     // drops this bar from its own compact panel entirely, so the space goes
     // back to the well instead of clipping the row's text.
-    if (narrow)
+    if (narrow || ! promotable.isPromoted())
     {
         placementBarArea = {};
     }
@@ -979,6 +1046,10 @@ void SpectrumView::layOutWells()
                                                handleWidth, handleHeight);
 
     refreshGuideZoneAreas();
+
+    // Expand button: inside the well's own frame, top-right, clear of the
+    // toolbar row above it and the target handle at the plot's right edge.
+    promotable.layOutButton (wellArea);
 }
 
 void SpectrumView::refreshGuideZoneAreas()
@@ -989,13 +1060,15 @@ void SpectrumView::refreshGuideZoneAreas()
 
 void SpectrumView::layOutPlacementBar()
 {
-    prevElementButton.setVisible (! narrow);
-    nextElementButton.setVisible (! narrow);
-    genreCombo.setVisible (! narrow);
-    guidesButton.setVisible (! narrow);
-    saveGuideSetButton.setVisible (! narrow);
+    const auto showPlacementControls = ! narrow && promotable.isPromoted();
 
-    if (narrow)
+    prevElementButton.setVisible (showPlacementControls);
+    nextElementButton.setVisible (showPlacementControls);
+    genreCombo.setVisible (showPlacementControls);
+    guidesButton.setVisible (showPlacementControls);
+    saveGuideSetButton.setVisible (showPlacementControls);
+
+    if (! showPlacementControls)
         return;
 
     // Same tightening as the toolbar above it, and for the same reason: at the
@@ -1042,7 +1115,7 @@ void SpectrumView::resized()
 
     for (auto* button : { &slopeButtons[0], &slopeButtons[1], &slopeButtons[2], &slopeButtons[3], &slopeButtons[4],
                           &avgButton, &instButton, &captureButton })
-        button->setVisible (! narrow);
+        button->setVisible (! narrow && promotable.isPromoted());
 
     if (narrow)
     {
@@ -1056,7 +1129,7 @@ void SpectrumView::resized()
         // *main* panel (user shrank the window) keeps FREEZE, while a
         // demoted mini slot (narrow because it's small by design) drops it
         // too, per the mock's compact mini-spectrum panel.
-        if (isMainScope)
+        if (promotable.isPromoted())
         {
             freezeButton.setVisible (true);
             auto buttons = toolbarArea.withTrimmedLeft (72);
@@ -1080,7 +1153,21 @@ void SpectrumView::resized()
         const auto groupGap = tightToolbar ? 8 : 14;
         constexpr int itemGap = 3;
 
-        auto buttons = toolbarArea.withTrimmedLeft (tightToolbar ? 42 : 46);
+        // Right-aligned as a group, so the SPECTRUM label at the far left
+        // (paintToolbar) has the row to itself instead of butting up against
+        // SLOPE.
+        const auto slopeLabelWidth = tightToolbar ? 42 : 46;
+        const auto slopeButtonsWidth = 5 * (tightToolbar ? 41 : 52) + 4 * itemGap;
+        const auto dbOctWidth = tightToolbar ? 38 : 52;
+        const auto avgInstWidth = 44 + itemGap + 44;
+        const auto freezeWidth = toolbarArea.getHeight();
+        const auto captureWidth = tightToolbar ? toolbarArea.getHeight() : 112;
+        const auto clusterWidth = slopeLabelWidth + slopeButtonsWidth + dbOctWidth + avgInstWidth
+                                 + groupGap + freezeWidth + groupGap + captureWidth;
+
+        auto cluster = toolbarArea.removeFromRight (clusterWidth);
+        slopeLabelArea = cluster.removeFromLeft (slopeLabelWidth);
+        auto buttons = cluster;
 
         for (auto& button : slopeButtons)
         {
@@ -1098,7 +1185,7 @@ void SpectrumView::resized()
 
         // Square: the snowflake replaced the word, so the 66 px box would
         // have been a small glyph floating in a wide button.
-        freezeButton.setVisible (true);
+        freezeButton.setVisible (promotable.isPromoted());
         freezeButton.setBounds (buttons.removeFromLeft (buttons.getHeight()).reduced (1, 2));
         buttons.removeFromLeft (groupGap);
 
@@ -1119,10 +1206,10 @@ void SpectrumView::mouseDown (const juce::MouseEvent& e)
     // Demoted to a mini slot, a click promotes this view instead of starting
     // any of the drags below - early return before any of that logic so the
     // two states never both fire.
-    if (! isMainScope)
+    if (! promotable.isPromoted())
     {
-        if (onRequestPromote != nullptr)
-            onRequestPromote();
+        if (promotable.onRequestPromote != nullptr)
+            promotable.onRequestPromote();
 
         return;
     }
@@ -1193,13 +1280,13 @@ void SpectrumView::mouseUp (const juce::MouseEvent&)
 
 void SpectrumView::mouseMove (const juce::MouseEvent& e)
 {
-    cursorActive = true;
+    promotable.setHovering (true);
     cursorPosition = e.position;
 
     // Demoted: a plain pointing hand says "clickable to promote" - no data
     // readout, no target-handle drag to hint at, so no other cursor makes
     // sense here. Main scope keeps its existing crosshair/drag affordances.
-    if (! isMainScope)
+    if (! promotable.isPromoted())
         setMouseCursor (juce::MouseCursor::PointingHandCursor);
     else
         setMouseCursor (isOverTargetHandle (e.position) ? juce::MouseCursor::UpDownResizeCursor
@@ -1209,7 +1296,7 @@ void SpectrumView::mouseMove (const juce::MouseEvent& e)
 
 void SpectrumView::mouseExit (const juce::MouseEvent&)
 {
-    cursorActive = false;
+    promotable.setHovering (false);
     repaint (plotArea);
 }
 

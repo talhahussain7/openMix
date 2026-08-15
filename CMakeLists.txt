@@ -83,6 +83,8 @@ set_target_properties(openMixData PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 target_sources(openMix PRIVATE
     Source/Core/PluginProcessor.cpp
     Source/Core/PluginEditor.cpp
+    Source/Core/ChassisLayout.cpp
+    Source/Core/ChassisPainter.cpp
     Source/UI/Theme/Theme.cpp
     Source/UI/Theme/Fonts.cpp
     Source/UI/Theme/Materials.cpp
@@ -119,6 +121,7 @@ target_include_directories(openMix PRIVATE
     Source/UI/Views/Bands
     Source/UI/Views/Controls
     Source/UI/Views/Gallery
+    Source/UI/Views/Shared
     Source/UI/Views/Spectrum
     Source/UI/Views/Stereo
     Source/UI/Views/Waveform)
@@ -202,6 +205,8 @@ target_sources(editorShot PRIVATE
     Tools/EditorShot.cpp
     Source/Core/PluginProcessor.cpp
     Source/Core/PluginEditor.cpp
+    Source/Core/ChassisLayout.cpp
+    Source/Core/ChassisPainter.cpp
     Source/UI/Theme/Theme.cpp
     Source/UI/Theme/Fonts.cpp
     Source/UI/Theme/Materials.cpp

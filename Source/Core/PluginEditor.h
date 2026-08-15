@@ -2,6 +2,8 @@
 
 #include "ABSwitch.h"
 #include "BandSoloView.h"
+#include "ChassisLayout.h"
+#include "ChassisPainter.h"
 #include "FrameBudgetTracker.h"
 #include "PluginProcessor.h"
 #include "FullTrackWaveformView.h"
@@ -83,18 +85,42 @@ private:
         150%. */
     float radiusFor (float mockRadius) const noexcept { return pxf (mockRadius); }
 
-    void layOutChassis();
-    void layOutCompact();
-    void layOutViewButtons();
     void timerCallback() override;
 
-    void paintHeader (juce::Graphics&);
-    void paintCompactHeader (juce::Graphics&);
-    void paintViewButtons (juce::Graphics&);
-    void paintFooter (juce::Graphics&);
-    void paintLoudnessReadouts (juce::Graphics&, juce::Rectangle<float> area, int columns);
-    void paintMeterRail (juce::Graphics&);
-    void paintLowerPanePlaceholders (juce::Graphics&);
+    //== timerCallback() sub-polls, one concern each (see timerCallback() itself
+    //   for the fixed order they run in — do not reorder without checking for
+    //   dependencies between them, e.g. pollReferenceStatus() feeding LINK
+    //   re-alignment). ====================================================
+    /** Concern 1: republish host transport into LoopRegions (spec §4), plus
+        the spectrum's slope-tilt gate, which rides the same transport read. */
+    void pollTransport (const omix::TransportInfo& transportInfo);
+    /** Concern 2: push the host's tempo/time-signature into the waveform
+        engine, which sizes bar-length oscilloscope time bases from it. */
+    void pollTempo (const omix::TransportInfo& transportInfo);
+    /** Concern 3: fan the (host-automatable) bypass parameter out to every
+        view that dims for it. Polled rather than only pushed from
+        toggleBypass() since automation can flip it with no click here. */
+    void pollBypassDimming();
+    /** Concern 4: diff the reference player's status against the last-seen
+        copy and propagate any change (loaded/name/message/gain), including
+        re-arming LINK alignment on a reference swap. */
+    void pollReferenceStatus();
+    /** Concern 5: once an armed alignment pass reports complete, lock (or
+        fail to lock) transport-following exactly once per pass. */
+    void pollAlignment();
+    /** Concern 6 + snapshot pull: reset analysis state on transport stop,
+        then (while playing) pull the analysis engine's latest snapshot into
+        the scopes. Kept as one method since both branches key off the same
+        transportInfo.isPlaying edge. */
+    void pollAnalysisSnapshot (const omix::TransportInfo& transportInfo);
+    /** Concern 7: automatic 60->30 fps degrade once frame time stays over
+        budget for 2 s running. */
+    void pollFrameBudget();
+
+    /** State ChassisPainter::paintFooter() needs beyond the ChassisRects it
+        already gets - assembled fresh each paint() from the editor's own
+        member state (loop selection, reference status, trim proportions...). */
+    ChassisFooterState footerState() const;
 
     //== View modes ===========================================================
     /** Where a scope lives right now: the main pane if it is promoted,
@@ -104,11 +130,15 @@ private:
     void applyViewVisibility();
     void setMainScope (MainScope);
     void setFullView (bool);
-    void setLowerCollapsed (bool);
+
+    /** Each scope's own expand button (top-right of its frame) reads FULL
+        engaged only while it is both the promoted main scope and FULL is on -
+        a demoted mini view's button always means "promote and go full". */
+    void updateExpandButtons();
+
     void setCompactMode (bool);
     void applySizeConstraints();
 
-    void chooseReferenceFile();
     void loadReference (const juce::File&);
     void setLinkEnabled (bool);
 
@@ -135,38 +165,24 @@ private:
     // and would otherwise outlive the LookAndFeel it draws itself with.
     juce::TooltipWindow tooltipWindow { this, 600 };
 
-    // Frame regions, computed once per resize (design §5). paint() only draws
-    // them; it never re-derives a rectangle resized() already owns.
-    juce::Rectangle<int> headerArea, footerArea;
-    juce::Rectangle<int> workspaceArea, meterRailArea, inputMeterArea, outputMeterArea;
-    juce::Rectangle<int> mainScopeArea, lowerPaneArea;
-    juce::Rectangle<int> waveformArea, stereoArea, bandSoloArea, monitorArea;
-    juce::Rectangle<int> abSwitchArea, sourceFieldArea, loopRowArea, linkButtonArea,
-                         knobRowArea, readoutArea;
-    std::array<juce::Rectangle<int>, omix::LoopRegions::numLoops> loopCellAreas;
-
-    // Scope selector + view-mode toggles, in the header. The mock puts the
-    // scope selector in the main scope's own toolbar and the lower-pane caret
-    // in the placement bar, both of which belong to SpectrumView; keeping all
-    // five here means one owner, one hit-test, and controls that survive the
-    // spectrum not being the main scope.
-    std::array<juce::Rectangle<int>, 3> scopeButtonAreas;
-    juce::Rectangle<int> fullButtonArea, lowerButtonArea, compactButtonArea;
+    // Every rect layOutChassis()/layOutCompact() used to compute and stash as
+    // separate member fields, now one struct computed once per resize by
+    // ChassisLayout - see resized(). paint() only reads it through
+    // ChassisPainter; it never re-derives a rectangle resized() already owns.
+    ChassisRects layout;
 
     // BYPASS (ticket): a real host-automatable APVTS bool, so it lives in the
     // header next to the other global toggles rather than owning its own
     // bool here — engaged state is always read straight off the parameter.
-    juce::Rectangle<int> bypassButtonArea;
     bool isBypassed() const noexcept;
     void toggleBypass();
 
     MainScope mainScope = MainScope::spectrum;
 
     // FULL gives the main scope the whole workspace, meter rail included -
-    // that is what "over the workspace" means; the lower-pane caret only takes
-    // the lower row. COMPACT switches to the mock's vertical strip.
+    // that is what "over the workspace" means. COMPACT switches to the mock's
+    // vertical strip.
     bool fullView = false;
-    bool lowerCollapsed = false;
     bool compactMode = false;
 
     // Edge-detects transport stop, which resets the analysis to zero.
@@ -174,10 +190,21 @@ private:
 
     // SMOOTH, RANGE, AVG WIN knobs in the footer (design §5), each a drag
     // proportion in [0, 1]. TILT was removed (never had an engine parameter).
-    std::array<juce::Rectangle<int>, 3> trimKnobAreas;
-    float smoothProportion = 0.5f;
-    float rangeProportion = 0.5f;
-    float avgWinProportion = 0.5f;
+    // Their rects live on layout.trimKnobAreas.
+    // Off by default: confirmed against SPAN's own Spectrum Mode Editor
+    // (Smooth: OFF) that this matches SPAN's real shipped default - the
+    // earlier "spikier than SPAN" comparison was INST vs SPAN's default
+    // RT AVG type, not a frequency-smoothing mismatch (see avgButton default
+    // in SpectrumView.h).
+    float smoothProportion = 0.0f;
+
+    // 0.0 -> 60 dB (SpectrumEngine::rangeDbFor's bottom of its 60-120 range),
+    // matching SPAN's own default -78..-18 dB (60 dB) span.
+    float rangeProportion = 0.0f;
+
+    // ~0.0526 -> 1.0 s (SpectrumEngine::averageWindowSecondsFor's 0.5-10 s
+    // range), matching SPAN's own default "Avg Time" of 1000 ms.
+    float avgWinProportion = 0.5f / 9.5f;
 
     // LINK, drawn in the footer and read by the scope. Off by default: the
     // second analyser only earns its keep once you are actually comparing.

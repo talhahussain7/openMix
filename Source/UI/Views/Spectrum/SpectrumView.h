@@ -3,6 +3,8 @@
 #include "AnalysisEngine.h"
 #include "BandIsolation.h"
 #include "GuideStore.h"
+#include "IconPaths.h"
+#include "MiniSlotPromotable.h"
 #include "Theme.h"
 
 #include <juce_opengl/juce_opengl.h>
@@ -68,26 +70,28 @@ public:
 
     /** Mirrors the processor's bypass parameter: while true, paint() draws
         with palette.bypassedDim() instead of the live palette (design match
-        for the mock's workspace filter). */
-    void setBypassed (bool shouldBeBypassed) { if (bypassed != shouldBeBypassed) { bypassed = shouldBeBypassed; repaint(); } }
+        for the mock's workspace filter). Lifecycle (redundant-call guard,
+        state) lives on `promotable`; the constructor registers a plain repaint
+        as `promotable.onBypassedChanged` - the actual palette swap happens
+        lazily in paint() from promotable.isBypassed(). */
+    void setBypassed (bool shouldBeBypassed) { promotable.setBypassed (shouldBeBypassed); }
 
     /** Whether this view is currently the promoted main scope, as opposed to
         sitting demoted in a mini lower-row slot. Kept in sync by PluginEditor
-        whenever the promoted scope changes or the layout recomputes. */
-    void setIsMainScope (bool shouldBeMainScope)
-    {
-        if (isMainScope == shouldBeMainScope)
-            return;
-
-        isMainScope = shouldBeMainScope;
-        repaint();
-    }
+        whenever the promoted scope changes or the layout recomputes. The
+        constructor registers the GL context attach/detach (below) plus
+        resized()/repaint() as `promotable.onPromotedChanged`. */
+    void setPromoted (bool shouldBePromoted) { promotable.setPromoted (shouldBePromoted); }
 
     /** Fires when the user clicks this view while it is demoted to a mini
         slot - PluginEditor wires this to setMainScope() the same way the
         SPECTR/WAVE/VECTOR toolbar buttons already do. Never fires while this
-        view is the main scope. */
-    std::function<void()> onRequestPromote;
+        view is the main scope. Set directly: `spectrum.promotable.onRequestPromote = ...`. */
+    void setFullViewEngaged (bool shouldBeEngaged) { promotable.setFullViewEngaged (shouldBeEngaged); }
+
+    // Owns promoted/hover state, the expand button and its callbacks, and the
+    // hover-affordance paint routine - see CONTEXT.md, "Promoted / demoted".
+    MiniSlotPromotable promotable;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -152,11 +156,8 @@ private:
 
     // The palette paint() actually draws with: a straight copy of `palette`
     // normally, `palette.bypassedDim()` while bypassed (see setBypassed()).
+    // The bypassed bool itself lives on promotable (promotable.isBypassed()).
     Palette activePalette { Palette::dark() };
-    bool bypassed = false;
-
-    // See setIsMainScope()/onRequestPromote above.
-    bool isMainScope = true;
 
     // Slope options of spec §3, default +4.5 dB/oct (the perceptual tilt).
     static constexpr float slopeOptions[] { 0.0f, 1.0f, 3.0f, 4.5f, 6.0f };
@@ -170,7 +171,9 @@ private:
     juce::TextButton captureButton { "CAPTURE" };
 
     // AVG / INST (ticket "Analyzer trims and readouts"): AVG is the default,
-    // per the mock's own initial state.
+    // matching SPAN's own default analyzer type ("RT AVG") - SPAN's jagged,
+    // high-resolution look comes from numPoints/SMOOTH=off, not from reading
+    // unaveraged; SPAN's own default Avg Time is 1000 ms, not zero.
     juce::TextButton avgButton { "AVG" }, instButton { "INST" };
     bool useAveragedCurve = true;
 
@@ -181,7 +184,7 @@ private:
     bool frozen = false;
     std::array<float, SpectrumEngine::numPoints> frozenCurveDb;
 
-    juce::Rectangle<int> toolbarArea, wellArea, plotArea, placementBarArea;
+    juce::Rectangle<int> toolbarArea, wellArea, plotArea, placementBarArea, slopeLabelArea;
 
     // Below this width the toolbar's SLOPE/dB-oct/AVG/INST/CAPTURE controls
     // and the whole PLACEMENT bar no longer fit without clipping - matches
@@ -233,7 +236,7 @@ private:
     // RANGE trim: the well's vertical span. Ceiling is always 0 dB. Bounds
     // live in SpectrumEngine (single source of truth, ticket "Analysis graph
     // correctness"); only the default is view-local.
-    static constexpr float defaultDisplayRangeDb = 90.0f;
+    static constexpr float defaultDisplayRangeDb = 60.0f;   // SPAN's own default (-78..-18 dB)
     float displayRangeDb = defaultDisplayRangeDb;
 
     // Gates the slope tilt in displayDbAt() — see setSignalActive().
@@ -250,9 +253,9 @@ private:
     bool draggingTargetLine = false;
     juce::Rectangle<float> targetHandleArea;
 
-    // Cursor readout (ticket): frequency and level under the pointer while it
-    // sits over the well.
-    bool cursorActive = false;
+    // Cursor readout position (ticket): frequency and level under the
+    // pointer while it sits over the well. The hover boolean itself lives on
+    // promotable, shared with the promote affordance.
     juce::Point<float> cursorPosition;
 
     juce::Path curveStroke, curveFill;

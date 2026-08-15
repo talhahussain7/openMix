@@ -254,11 +254,14 @@ void BandSoloView::paint (juce::Graphics& g)
     const auto loX = strip.getX() + xForHz (range.loHz) * strip.getWidth();
     const auto hiX = strip.getX() + xForHz (range.hiHz) * strip.getWidth();
 
-    g.setColour (palette.copper.withAlpha (0.5f));
-    g.fillRect (juce::Rectangle<float> (loX, strip.getY(), hiX - loX, strip.getHeight()));
-    g.setColour (palette.copperBright);
-    g.fillRect (juce::Rectangle<float> (loX - 1.0f, strip.getY(), 2.0f, strip.getHeight()));
-    g.fillRect (juce::Rectangle<float> (hiX - 1.0f, strip.getY(), 2.0f, strip.getHeight()));
+    if (soloed >= 0)
+    {
+        g.setColour (palette.copper.withAlpha (0.5f));
+        g.fillRect (juce::Rectangle<float> (loX, strip.getY(), hiX - loX, strip.getHeight()));
+        g.setColour (palette.copperBright);
+        g.fillRect (juce::Rectangle<float> (loX - 1.0f, strip.getY(), 2.0f, strip.getHeight()));
+        g.fillRect (juce::Rectangle<float> (hiX - 1.0f, strip.getY(), 2.0f, strip.getHeight()));
+    }
 
     const auto endLabels = strip.reduced (6.0f, 0.0f);
     const auto endFont = fonts::readout (juce::jlimit (8.0f, 11.0f, strip.getHeight() * 0.55f));
@@ -270,6 +273,13 @@ void BandSoloView::paint (juce::Graphics& g)
                                  juce::Justification::centredLeft);
     materials::drawEngravedText (g, "20k", endLabels, endFont, palette.slate100,
                                  juce::Justification::centredRight);
+
+    const auto centreLabel = soloed >= 0
+                                  ? juce::String ((int) range.loHz) + "-" + juce::String ((int) range.hiHz) + " Hz"
+                                  : juce::String ("FULL RANGE" + juce::String (juce::CharPointer_UTF8 (" \xc2\xb7 ")) + "NO SOLO");
+    materials::drawEngravedText (g, centreLabel, endLabels, endFont,
+                                 soloed >= 0 ? palette.copperBright : palette.slate300,
+                                 juce::Justification::centred);
 }
 
 } // namespace omix

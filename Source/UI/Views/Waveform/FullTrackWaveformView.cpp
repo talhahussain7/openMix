@@ -338,15 +338,20 @@ void FullTrackWaveformView::resized()
     headerArea = content.removeFromTop (14);
     content.removeFromTop (8);
 
-    content.removeFromBottom (8);
-    auto bottomRow = content.removeFromBottom (30);
+    // The well fills everything left of the header - NOTE/CREST used to be
+    // carved out of it as a separate bottom row, which left the panel's own
+    // reserved height well short of the well's actual bottom edge whenever
+    // the container was taller than that fixed row needed (the promoted
+    // centre slot especially). They read fine as an inset strip along the
+    // well's own bottom edge instead, the same way the LOOP/BAR label
+    // already overlays the well's top edge.
+    wellArea = content;
+    plotArea = wellArea.reduced (6, 8);
+
+    auto bottomRow = wellArea.reduced (10, 8).removeFromBottom (30);
     crestArea = bottomRow.removeFromRight (128);
     bottomRow.removeFromRight (8);
     noteArea = bottomRow;
-
-    content.removeFromBottom (8);
-    wellArea = content;
-    plotArea = wellArea.reduced (6, 8);
 }
 
 } // namespace omix
