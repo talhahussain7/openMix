@@ -60,6 +60,15 @@ public:
         // One trigger-aligned oscilloscope window, as min/max columns.
         WaveformEngine::Trace waveform;
 
+        // The reference clip's own stereo field and oscilloscope trace,
+        // analysed alongside the mix while LINK is engaged - same idea as
+        // referenceDb above, just for the vectorscope and oscilloscope.
+        // Shares referenceValid rather than getting its own flags: all three
+        // reference analyses are fed from the same referenceFifo drain in the
+        // same iteration of run(), so they go stale together.
+        StereoEngine::Result referenceStereo;
+        WaveformEngine::Trace referenceWaveform;
+
         // LINK's alignment pass: whether it has finished, whether it found a
         // confident match, and (when it did) the offset to add to transport
         // seconds to land on the same moment of the reference.
@@ -92,6 +101,8 @@ public:
         alignment.prepare (sampleRateIn);
 
         referenceSpectrum.prepare (sampleRateIn);
+        referenceStereoEngine.prepare (sampleRateIn);
+        referenceWaveformEngine.prepare (sampleRateIn);
 
         inputFifo.prepare (numChannels, capacity);
         outputFifo.prepare (numChannels, capacity);
@@ -161,6 +172,15 @@ public:
         const juce::ScopedLock sl (snapshotLock);
         return snapshots[(size_t) readIndex.load (std::memory_order_relaxed)];
     }
+
+    /** Audio thread. The one scalar processBlock() actually needs (to feed
+        the reference player's loudness match), published lock-free so the
+        audio thread never contends with getSnapshot()'s lock. Updated every
+        publish() alongside the locked snapshot; relaxed order is fine since
+        it's just a meter value read once a block, not a synchronisation
+        point for other data. This is the ONLY accessor safe to call from
+        processBlock — getSnapshot() is UI-timer-rate only. */
+    float getShortTermLufsRT() const noexcept { return shortTermLufsAtomic.load (std::memory_order_relaxed); }
 
     //== Analyzer trims (ticket "Analyzer trims and readouts") =================
     // Message thread. Forwarded straight to the analysis-thread engines,
@@ -275,6 +295,8 @@ private:
             if (const auto n = referenceFifo.pop (drainBuffer, drainBuffer.getNumSamples()); n > 0)
             {
                 referenceSpectrum.process (drainBuffer, n);
+                referenceStereoEngine.process (drainBuffer, n);
+                referenceWaveformEngine.process (drainBuffer, n);
                 referenceSilentSeconds = 0.0;
                 drainedAny = true;
             }
@@ -307,6 +329,8 @@ private:
         referenceSpectrum.prepare (sampleRate);
         stereo.prepare (sampleRate);
         waveform.prepare (sampleRate);
+        referenceStereoEngine.prepare (sampleRate);
+        referenceWaveformEngine.prepare (sampleRate);
         loudness.prepare (sampleRate, preparedChannels, preparedBlockSize);
         alignment.cancel();
         referenceSilentSeconds = referenceTimeoutSeconds;
@@ -335,8 +359,11 @@ private:
         slot.referenceDb   = referenceSpectrum.getDisplayDb();
         slot.referenceValid = referenceSilentSeconds < referenceTimeoutSeconds;
         slot.loudness      = loudness.getResult();
+        shortTermLufsAtomic.store (slot.loudness.shortTermLufs, std::memory_order_relaxed);
         slot.stereo        = stereo.getResult();
         slot.waveform      = waveform.getTrace();
+        slot.referenceStereo   = referenceStereoEngine.getResult();
+        slot.referenceWaveform = referenceWaveformEngine.getTrace();
         slot.alignment     = alignment.getResult();
         readIndex.store (next, std::memory_order_relaxed);
     }
@@ -364,6 +391,8 @@ private:
     LoudnessEngine loudness;  // analysis thread only
     StereoEngine stereo;      // analysis thread only
     WaveformEngine waveform;  // analysis thread only
+    StereoEngine referenceStereoEngine;      // analysis thread only
+    WaveformEngine referenceWaveformEngine;  // analysis thread only
     AlignmentEngine alignment; // analysis thread only
 
     std::atomic<bool> alignmentRequested { false };
@@ -375,6 +404,10 @@ private:
     juce::CriticalSection snapshotLock; // guards snapshots[] + readIndex against getSnapshot()'s copy
     std::array<Snapshot, 2> snapshots;
     std::atomic<int> readIndex { 0 };
+
+    // Lock-free mirror of snapshots[].loudness.shortTermLufs, for the audio
+    // thread's processBlock(); written in publish() alongside the locked copy.
+    std::atomic<float> shortTermLufsAtomic { -100.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AnalysisEngine)
 };

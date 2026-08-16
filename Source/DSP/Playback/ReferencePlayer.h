@@ -45,10 +45,6 @@ public:
     /** Spec §4: the A/B switch crossfades over 10 ms to avoid clicks. */
     static constexpr double crossfadeSeconds = 0.010;
 
-    /** Gain match measures the opening of the track, not all of it — a long
-        quiet outro should not decide how loud the chorus plays. */
-    static constexpr double gainMatchWindowSeconds = 30.0;
-
     /** Manual GAIN override range (ticket). */
     static constexpr float manualGainMinDb = -24.0f;
     static constexpr float manualGainMaxDb =  24.0f;
@@ -615,12 +611,14 @@ private:
         }
     }
 
-    /** Integrated LUFS over the opening window sets the gain; the peak ceiling
-        then caps it, so the result is loudness-matched but never hot. Returns
+    /** Integrated LUFS over the whole clip sets the gain; the peak ceiling
+        then caps it, so the result is loudness-matched but never hot. A
+        one-time analysis over the full track (not just its opening) avoids
+        biasing loud or quiet on tracks with a fade-in or fade-out. Returns
         dB relative to the clip's unity buffer. */
     static float matchGainDb (juce::AudioBuffer<float>& source, int numSamples, double rate, int channels)
     {
-        const auto window = juce::jmin (numSamples, (int) (gainMatchWindowSeconds * rate));
+        const auto window = numSamples;
 
         LoudnessEngine loudness;
         constexpr int blockSize = 4096;

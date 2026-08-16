@@ -1,7 +1,10 @@
 #pragma once
 
 #include "AnalysisEngine.h"
+#include "BandIsolation.h"
 #include "GuideStore.h"
+#include "IconPaths.h"
+#include "MiniSlotPromotable.h"
 #include "Theme.h"
 
 #include <juce_opengl/juce_opengl.h>
@@ -13,8 +16,10 @@ namespace omix
 
 /**
     The main analyzer scope: toolbar with the slope selector on top, spectrum
-    well beneath, and the mix-minus-reference delta strip under that when it is
-    switched on (design §5 mock, "ANALYZE").
+    well beneath. The mix-vs-reference comparison lives in the hover readout
+    (paintCursorReadout()) rather than a separate delta strip - hovering the
+    well shows frequency, MIX/REF level and their difference at that exact
+    point, with a dot marking each curve (design §5 mock, "ANALYZE").
 
     Rendering rule from spec §2: the curve is a pre-built Path rebuilt only when
     a new snapshot lands or the slope changes — never per frame. The GL context
@@ -27,7 +32,7 @@ public:
         so the target-line drag is one Cmd+Z away from gone the same way a
         loop-region drag is. `guideStoreIn` is the processor's own GuideStore,
         so a saved guide set outlives this editor. */
-    SpectrumView (const Palette&, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn);
+    SpectrumView (const Palette&, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn, BandIsolation& bandIsolationIn);
     ~SpectrumView() override;
 
     /** UI thread, once per timer tick. Rebuilds the curves and repaints only if
@@ -65,8 +70,28 @@ public:
 
     /** Mirrors the processor's bypass parameter: while true, paint() draws
         with palette.bypassedDim() instead of the live palette (design match
-        for the mock's workspace filter). */
-    void setBypassed (bool shouldBeBypassed) { if (bypassed != shouldBeBypassed) { bypassed = shouldBeBypassed; repaint(); } }
+        for the mock's workspace filter). Lifecycle (redundant-call guard,
+        state) lives on `promotable`; the constructor registers a plain repaint
+        as `promotable.onBypassedChanged` - the actual palette swap happens
+        lazily in paint() from promotable.isBypassed(). */
+    void setBypassed (bool shouldBeBypassed) { promotable.setBypassed (shouldBeBypassed); }
+
+    /** Whether this view is currently the promoted main scope, as opposed to
+        sitting demoted in a mini lower-row slot. Kept in sync by PluginEditor
+        whenever the promoted scope changes or the layout recomputes. The
+        constructor registers the GL context attach/detach (below) plus
+        resized()/repaint() as `promotable.onPromotedChanged`. */
+    void setPromoted (bool shouldBePromoted) { promotable.setPromoted (shouldBePromoted); }
+
+    /** Fires when the user clicks this view while it is demoted to a mini
+        slot - PluginEditor wires this to setMainScope() the same way the
+        SPECTR/WAVE/VECTOR toolbar buttons already do. Never fires while this
+        view is the main scope. Set directly: `spectrum.promotable.onRequestPromote = ...`. */
+    void setFullViewEngaged (bool shouldBeEngaged) { promotable.setFullViewEngaged (shouldBeEngaged); }
+
+    // Owns promoted/hover state, the expand button and its callbacks, and the
+    // hover-affordance paint routine - see CONTEXT.md, "Promoted / demoted".
+    MiniSlotPromotable promotable;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -76,12 +101,17 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
 
+    /** GL context creation/attachment can block on window-server/GPU-driver
+        setup, so it must not happen synchronously in the constructor (many
+        hosts construct the editor on a thread they are themselves
+        synchronously waiting on). Deferred here until the component is
+        actually showing in a real top-level window, attached once. */
+    void parentHierarchyChanged() override;
+
 private:
     void rebuildPaths();
-    void rebuildDeltaPaths();
     void layOutWells();
     void layOutPlacementBar();
-    void updateAdvice();
     void refreshMixCurve();
 
     void promptSaveGuideSet();
@@ -90,7 +120,7 @@ private:
 
     void paintToolbar (juce::Graphics&);
     void paintScopeWell (juce::Graphics&);
-    void paintDeltaWell (juce::Graphics&);
+    void paintBandFocusOverlay (juce::Graphics&);
     void paintLegend (juce::Graphics&);
     void paintCursorReadout (juce::Graphics&);
     void paintGuideZones (juce::Graphics&);
@@ -105,7 +135,6 @@ private:
     float xForFrequency (float hz) const noexcept;
     float frequencyForX (float x) const noexcept;
     float yForDecibels (float db) const noexcept;
-    float yForDelta (float db) const noexcept;
     float yForTargetLine (float db) const noexcept;
 
     bool isOverTargetHandle (juce::Point<float>) const noexcept;
@@ -121,33 +150,30 @@ private:
 
     juce::UndoManager& undoManager;
     GuideStore& guideStore;
+    BandIsolation& bandIsolation;
 
     const Palette& palette;
 
     // The palette paint() actually draws with: a straight copy of `palette`
     // normally, `palette.bypassedDim()` while bypassed (see setBypassed()).
+    // The bypassed bool itself lives on promotable (promotable.isBypassed()).
     Palette activePalette { Palette::dark() };
-    bool bypassed = false;
 
     // Slope options of spec §3, default +4.5 dB/oct (the perceptual tilt).
     static constexpr float slopeOptions[] { 0.0f, 1.0f, 3.0f, 4.5f, 6.0f };
     static constexpr size_t defaultSlopeIndex = 3;
     float slope = slopeOptions[defaultSlopeIndex];
 
-    // The delta strip's vertical range, from the mock's ±6 dB gutter labels.
-    static constexpr float deltaRangeDb = 6.0f;
-
     std::array<juce::TextButton, 5> slopeButtons;
-    // The Δ has to go in as an explicit UTF-8 pointer: as a bare char* literal
-    // JUCE read the two bytes as Latin-1 and the button said "Î" MIX-REF.
-    juce::TextButton deltaButton { juce::String (juce::CharPointer_UTF8 ("\xce\x94 MIX-REF")) };
 
     // "CAPTURE", not "CAPTURE CURVE" - the camera icon beside it already says
     // what is being captured, and the longer form clipped to "CAPTURE CURV".
     juce::TextButton captureButton { "CAPTURE" };
 
     // AVG / INST (ticket "Analyzer trims and readouts"): AVG is the default,
-    // per the mock's own initial state.
+    // matching SPAN's own default analyzer type ("RT AVG") - SPAN's jagged,
+    // high-resolution look comes from numPoints/SMOOTH=off, not from reading
+    // unaveraged; SPAN's own default Avg Time is 1000 ms, not zero.
     juce::TextButton avgButton { "AVG" }, instButton { "INST" };
     bool useAveragedCurve = true;
 
@@ -158,7 +184,7 @@ private:
     bool frozen = false;
     std::array<float, SpectrumEngine::numPoints> frozenCurveDb;
 
-    juce::Rectangle<int> toolbarArea, wellArea, plotArea, deltaWellArea, deltaPlotArea, placementBarArea;
+    juce::Rectangle<int> toolbarArea, wellArea, plotArea, placementBarArea, slopeLabelArea;
 
     // Below this width the toolbar's SLOPE/dB-oct/AVG/INST/CAPTURE controls
     // and the whole PLACEMENT bar no longer fit without clipping - matches
@@ -206,19 +232,17 @@ private:
 
     bool referenceValid = false;
     bool linkEnabled = false;
-    bool deltaEnabled = true;
 
     // RANGE trim: the well's vertical span. Ceiling is always 0 dB. Bounds
     // live in SpectrumEngine (single source of truth, ticket "Analysis graph
     // correctness"); only the default is view-local.
-    static constexpr float defaultDisplayRangeDb = 90.0f;
+    static constexpr float defaultDisplayRangeDb = 60.0f;   // SPAN's own default (-78..-18 dB)
     float displayRangeDb = defaultDisplayRangeDb;
 
     // Gates the slope tilt in displayDbAt() — see setSignalActive().
     bool signalActive = false;
 
     juce::String referenceName;
-    juce::String deltaAdvice;
 
     TargetCurve target;
 
@@ -229,15 +253,14 @@ private:
     bool draggingTargetLine = false;
     juce::Rectangle<float> targetHandleArea;
 
-    // Cursor readout (ticket): frequency and level under the pointer while it
-    // sits over the well.
-    bool cursorActive = false;
+    // Cursor readout position (ticket): frequency and level under the
+    // pointer while it sits over the well. The hover boolean itself lives on
+    // promotable, shared with the promote affordance.
     juce::Point<float> cursorPosition;
 
     juce::Path curveStroke, curveFill;
     juce::Path referenceStroke, referenceFill;
     juce::Path targetStroke;
-    juce::Path deltaStroke, deltaFill;
 
     // Scope rendering is GL-backed per spec §2; the context owns this component's
     // repaints for as long as it is attached, which means paint() runs on the
@@ -249,6 +272,7 @@ private:
     juce::CriticalSection stateLock;
 
     juce::OpenGLContext openGLContext;
+    bool glContextAttached = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SpectrumView)
 };

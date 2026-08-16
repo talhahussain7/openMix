@@ -43,6 +43,32 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
     {
         processorRef.getAnalysisEngine().setWaveformTimeBase (timeBase);
     };
+
+    // Clicking a demoted/mini scope panel promotes it, the same effect as
+    // the SPECTR/WAVE/VECTOR toolbar buttons.
+    spectrum.promotable.onRequestPromote     = [this] { setMainScope (MainScope::spectrum); };
+    waveformView.promotable.onRequestPromote = [this] { setMainScope (MainScope::waveform); };
+    stereoView.promotable.onRequestPromote   = [this] { setMainScope (MainScope::stereo); };
+
+    // Expand button, now inside each view's own frame (moved out of the
+    // header, item "viewer expand button"): a mini view's click promotes it
+    // and goes full in one gesture; the main scope's click just toggles FULL.
+    const auto requestExpand = [this] (MainScope scope)
+    {
+        const auto wasMainScope = mainScope == scope;
+
+        if (! wasMainScope)
+            setMainScope (scope);
+
+        // Promoting a demoted view always lands it full; already-main just
+        // toggles, the same as the old FULL button did.
+        setFullView (! wasMainScope || ! fullView);
+    };
+
+    spectrum.promotable.onRequestExpand     = [requestExpand] { requestExpand (MainScope::spectrum); };
+    waveformView.promotable.onRequestExpand = [requestExpand] { requestExpand (MainScope::waveform); };
+    stereoView.promotable.onRequestExpand   = [requestExpand] { requestExpand (MainScope::stereo); };
+
     addAndMakeVisible (stereoView);
     addAndMakeVisible (abSwitch);
     addAndMakeVisible (referenceDrawer);
@@ -69,17 +95,24 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
     abSwitch.onSourceChanged = [this] (bool referenceSelected)
     {
         processorRef.getReferencePlayer().setReferenceSelected (referenceSelected);
-        repaint (footerArea);
+        repaint (layout.footerArea);
     };
 
-    referenceDrawer.onToggled = [this] { layOutReferenceDrawer(); };
+    // Every other layout-affecting interaction (compact toggle, full view,
+    // lower-collapse, scope change) re-runs the complete resized() pass, which
+    // recomputes layout.footerArea/layout.stereoArea/layout.bandSoloArea/layout.waveformArea from scratch.
+    // Calling only layOutReferenceDrawer() here made this the one path that
+    // trusted those cached rectangles instead of re-deriving them, so a
+    // transition that left them stale (a mode switch racing the host's async
+    // window resize) stayed stale until the next unrelated resize.
+    referenceDrawer.onToggled = [this] { resized(); };
 
     referenceDrawer.onActiveSlotChanged = [this]
     {
         const auto status = processorRef.getReferencePlayer().getStatus();
         abSwitch.setReferenceAvailable (status.loaded);
         updateWaveformPaneMode();
-        repaint (footerArea);
+        repaint (layout.footerArea);
     };
 
     // The processor already installed a callback here that republishes the
@@ -94,7 +127,7 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
         if (publishToPlayback != nullptr)
             publishToPlayback();
 
-        repaint (waveformArea);
+        repaint (layout.waveformArea);
     };
 
     // Capture hands the reference curve to the processor's target store, so it
@@ -107,13 +140,14 @@ OpenMixAudioProcessorEditor::OpenMixAudioProcessorEditor (OpenMixAudioProcessor&
 
     spectrum.setTargetCurve (processorRef.getTargetCurve());
     setLinkEnabled (linkEnabled);
+    updateExpandButtons();
 
     // Push the trim knobs' starting proportions into the engines they drive,
     // so RANGE/SMOOTH/AVG WIN read true from the first frame instead of only
     // taking effect after the first drag.
-    applyTrimProportion (1, smoothProportion);
-    applyTrimProportion (2, rangeProportion);
-    applyTrimProportion (3, avgWinProportion);
+    applyTrimProportion (0, smoothProportion);
+    applyTrimProportion (1, rangeProportion);
+    applyTrimProportion (2, avgWinProportion);
 
     setWantsKeyboardFocus (true);
     setSize (baseWidth, baseHeight);
@@ -134,20 +168,37 @@ void OpenMixAudioProcessorEditor::timerCallback()
 {
     const auto transportInfo = processorRef.getTransportInfo();
 
+    pollTransport (transportInfo);
+    pollTempo (transportInfo);
+    pollBypassDimming();
+    pollReferenceStatus();
+    pollAlignment();
+    pollAnalysisSnapshot (transportInfo);
+    pollFrameBudget();
+}
+
+void OpenMixAudioProcessorEditor::pollTransport (const omix::TransportInfo& transportInfo)
+{
     // Spec §4: a tempo or time-signature change re-resolves every set loop
     // region's seconds from its stored bar position.
     processorRef.getLoopRegions().setTransportInfo (transportInfo);
 
+    // Slope-tilts-silence fix: gate the spectrum's slope tilt on whether
+    // there's an actual signal running, independent of whatever gates the
+    // setSnapshot() call in pollAnalysisSnapshot().
+    spectrum.setSignalActive (transportInfo.isPlaying);
+}
+
+void OpenMixAudioProcessorEditor::pollTempo (const omix::TransportInfo& transportInfo)
+{
     // Oscilloscope bar-length time bases size their window from the host's
     // current tempo/time signature; the fast time base ignores this.
     processorRef.getAnalysisEngine().setWaveformTempo (transportInfo.bpm, transportInfo.numerator,
                                                         transportInfo.denominator);
+}
 
-    // Slope-tilts-silence fix: gate the spectrum's slope tilt on whether
-    // there's an actual signal running, independent of whatever gates the
-    // setSnapshot() call below.
-    spectrum.setSignalActive (transportInfo.isPlaying);
-
+void OpenMixAudioProcessorEditor::pollBypassDimming()
+{
     // Polled rather than only pushed from toggleBypass(): the host can flip
     // this parameter by automation with no click ever going through here.
     // BYPASS dims the whole workspace, not just the spectrum — every analysis
@@ -160,7 +211,10 @@ void OpenMixAudioProcessorEditor::timerCallback()
     stereoView.setBypassed (bypassed);
     bandSoloView.setBypassed (bypassed);
     monitorSection.setBypassed (bypassed);
+}
 
+void OpenMixAudioProcessorEditor::pollReferenceStatus()
+{
     if (const auto status = processorRef.getReferencePlayer().getStatus();
         status.loaded != referenceStatus.loaded || status.name != referenceStatus.name
             || status.message != referenceStatus.message || status.gainDb != referenceStatus.gainDb)
@@ -179,7 +233,10 @@ void OpenMixAudioProcessorEditor::timerCallback()
         if (linkEnabled && status.loaded && (! wasLoaded || status.name != previousName))
             triggerAlignment();
     }
+}
 
+void OpenMixAudioProcessorEditor::pollAlignment()
+{
     // Poll the alignment engine's latest pass: once it reports complete,
     // lock (or fail to lock) transport-following exactly once per pass
     // rather than every timer tick.
@@ -204,10 +261,13 @@ void OpenMixAudioProcessorEditor::timerCallback()
                 alignmentFailed = true;
             }
 
-            repaint (footerArea);
+            repaint (layout.footerArea);
         }
     }
+}
 
+void OpenMixAudioProcessorEditor::pollAnalysisSnapshot (const omix::TransportInfo& transportInfo)
+{
     // Transport stop resets the analysis rather than freezing it: correlation,
     // LUFS, meters and the scopes all go back to rest, so what's on screen is
     // never the last frame of a take you've since stopped listening to.
@@ -239,7 +299,10 @@ void OpenMixAudioProcessorEditor::timerCallback()
         stereoView.setSnapshot (meterSnapshot);
         waveformView.setSnapshot (meterSnapshot);
     }
+}
 
+void OpenMixAudioProcessorEditor::pollFrameBudget()
+{
     // Automatic degrade to 30 fps if frame time exceeds 12 ms for 2 s running.
     const auto now = juce::Time::getMillisecondCounterHiRes();
     const auto delta = now - lastTimerCallbackMs;
@@ -251,9 +314,9 @@ void OpenMixAudioProcessorEditor::timerCallback()
 
 void OpenMixAudioProcessorEditor::repaintOnVBlank()
 {
-    repaint (inputMeterArea);
-    repaint (outputMeterArea);
-    repaint (footerArea);
+    repaint (layout.inputMeterArea);
+    repaint (layout.outputMeterArea);
+    repaint (layout.footerArea);
 }
 
 namespace
@@ -278,684 +341,6 @@ namespace
     }
 }
 
-void OpenMixAudioProcessorEditor::layOutChassis()
-{
-    const auto margin = px (14);   // chassis padding, from the mock
-    const auto gutter = px (12);
-
-    auto content = getLocalBounds().reduced (margin);
-
-    headerArea = content.removeFromTop (px (56));
-    content.removeFromTop (gutter);
-
-    footerArea = content.removeFromBottom (px (104));
-    content.removeFromBottom (gutter);
-
-    workspaceArea = content;
-
-    // Both meters live in one panel down the right edge of the workspace, as
-    // the mock has them — a single frame element, not two.
-    //
-    // The rail is wider than the mock's 104 px because we print a dB scale the
-    // mock does not have: at 104 the scale gutter left the bars around 12 px,
-    // which is a hairline rather than a meter.
-    auto workspace = workspaceArea;
-
-    // FULL hands the main scope the whole workspace, so the rail goes with the
-    // lower row rather than bracketing a scope that has already swallowed
-    // everything else.
-    if (fullView)
-    {
-        meterRailArea = inputMeterArea = outputMeterArea = {};
-    }
-    else
-    {
-        meterRailArea = workspace.removeFromRight (px (152));
-        workspace.removeFromRight (gutter);
-
-        auto rail = meterRailArea.reduced (px (8));
-        inputMeterArea  = rail.removeFromLeft ((rail.getWidth() - px (8)) / 2);
-        outputMeterArea = rail.removeFromRight (inputMeterArea.getWidth());
-    }
-
-    if (fullView || lowerCollapsed)
-    {
-        lowerPaneArea = waveformArea = stereoArea = bandSoloArea = monitorArea = {};
-        mainScopeArea = workspace;
-    }
-    else
-    {
-        // 252 rather than 238: the band-solo and monitor panels stack in this
-        // row, and between them they need 14 px more than the row was giving
-        // them before their contents start crowding the panel edges.
-        lowerPaneArea = workspace.removeFromBottom (px (252));
-        workspace.removeFromBottom (gutter);
-        mainScopeArea = workspace;
-
-        // Lower row: waveform takes what is left of a fixed stereo pane and a
-        // fixed band-solo / monitor column.
-        auto lower = lowerPaneArea;
-        auto bandColumn = lower.removeFromRight (px (392));
-        lower.removeFromRight (gutter);
-        stereoArea = lower.removeFromRight (px (268));
-        lower.removeFromRight (gutter);
-        waveformArea = lower;
-
-        monitorArea = bandColumn.removeFromBottom (px (108));
-        bandColumn.removeFromBottom (px (12));
-        bandSoloArea = bandColumn;
-    }
-
-    // Footer: the A/B switch leads, then the reference slot and its loops, the
-    // analyzer trims, and the loudness readouts hard against the right edge.
-    auto row = footerArea.reduced (px (14), 0);
-
-    abSwitchArea = row.removeFromLeft (px (187)).withSizeKeepingCentre (px (187), px (86));
-    row.removeFromLeft (px (14));
-
-    auto slotColumn = row.removeFromLeft (px (210)).withSizeKeepingCentre (px (210), px (63));
-    sourceFieldArea = slotColumn.removeFromTop (px (32));
-    slotColumn.removeFromTop (px (5));
-    loopRowArea = slotColumn;
-
-    {
-        // I / II / III / IV select which of the four loop regions the
-        // waveform pane shows and edits (ticket "Full-track waveform and
-        // loop regions"). LINK keeps its own rectangle at the row's right.
-        auto cells = loopRowArea;
-        cells.removeFromRight (px (30));   // LINK's width, carved off below too
-        const auto gap = px (4);
-        const auto cellWidth = (cells.getWidth() - gap * (int) loopCellAreas.size()) / (int) loopCellAreas.size();
-
-        for (auto& cell : loopCellAreas)
-        {
-            cell = cells.removeFromLeft (cellWidth);
-            cells.removeFromLeft (gap);
-        }
-    }
-
-    // LINK sits at the right of the loop row, as the mock has it. It is a live
-    // control, so its rectangle is owned by the layout rather than being
-    // re-derived inside paintFooter where mouseDown could not see it.
-    linkButtonArea = loopRowArea.removeFromRight (px (30));
-
-    row.removeFromLeft (px (14));
-
-    // 470, not 428: five cells across it, and at 428 "TRUE PEAK" clipped to
-    // "TRUE PEA". The width comes out of the trim-knob row, which had the most
-    // slack of anything in the footer.
-    readoutArea = row.removeFromRight (px (470));
-    row.removeFromRight (px (14));
-    knobRowArea = row;
-
-    // TILT / SMOOTH / RANGE / AVG WIN (ticket "Analyzer trims and readouts");
-    // computed here rather than re-derived inside paintFooter so mouseDown
-    // and mouseDrag can hit-test the same rectangles the paint uses.
-    {
-        auto knobs = knobRowArea;
-        const auto groupWidth = (knobs.getWidth() - px (14) * ((int) trimKnobAreas.size() - 1))
-                                    / (int) trimKnobAreas.size();
-
-        for (size_t i = 0; i < trimKnobAreas.size(); ++i)
-        {
-            trimKnobAreas[i] = knobs.removeFromLeft (groupWidth);
-
-            if (i + 1 < trimKnobAreas.size())
-                knobs.removeFromLeft (px (14));
-        }
-    }
-
-    layOutViewButtons();
-}
-
-void OpenMixAudioProcessorEditor::layOutViewButtons()
-{
-    // Right-aligned in the header. Three groups, separated by real gaps rather
-    // than the uniform 4 px the row used to run at - the old spacing made
-    // "which scope" and "how big" read as one undifferentiated strip of seven
-    // buttons, and BYPASS sat inside it as if it were another view mode.
-    //
-    //   [ SPECTR WAVE VECTOR ] ....... [ full | lower | compact ] ... [ BYPASS ]
-    //     what you are looking at        how it is arranged           global kill
-    //
-    // BYPASS is last and hard against the right edge, which is where the mock
-    // puts it (html line 65: outside the view-mode div) and where every
-    // analyser plugin an engineer already owns puts it.
-    const auto buttonHeight = px (26);   // was 22; a 22 px target is a small one to hit mid-mix
-    auto row = headerArea.reduced (px (14), 0).withSizeKeepingCentre (
-                   headerArea.getWidth() - px (28), buttonHeight);
-
-    const auto groupGap = px (16);   // between groups
-    const auto itemGap  = px (4);    // within a group
-
-    if (compactMode)
-    {
-        // A 344 px strip fits the way back out and the global kill, nothing
-        // else - the mock's compact header carries exactly these two.
-        scopeButtonAreas = {};
-        fullButtonArea = lowerButtonArea = {};
-
-        bypassButtonArea = row.removeFromRight (px (74));
-        row.removeFromRight (groupGap);
-        compactButtonArea = row.removeFromRight (px (34));
-        return;
-    }
-
-    // BYPASS keeps a text label: it is the one control whose meaning must not
-    // depend on reading an icon, and "BYPASS" is the word on every console.
-    bypassButtonArea = row.removeFromRight (px (78));
-    row.removeFromRight (groupGap);
-
-    // View-mode group: all three are icons, so they get square buttons.
-    compactButtonArea = row.removeFromRight (buttonHeight);
-    row.removeFromRight (itemGap);
-    lowerButtonArea = row.removeFromRight (buttonHeight);
-    row.removeFromRight (itemGap);
-    fullButtonArea = row.removeFromRight (buttonHeight);
-    row.removeFromRight (groupGap);
-
-    // Scope selector: text, and wide enough for the labels not to sit hard
-    // against the button edges.
-    for (auto it = scopeButtonAreas.rbegin(); it != scopeButtonAreas.rend(); ++it)
-    {
-        *it = row.removeFromRight (px (68));
-        row.removeFromRight (itemGap);
-    }
-}
-
-void OpenMixAudioProcessorEditor::layOutCompact()
-{
-    // The mock's COMPACT VERTICAL VIEW: header, meters + readouts, one
-    // spectrum, monitor and band strips, then A/B anchored at the bottom.
-    // Everything that needs width - the waveform, the vectorscope, the trim
-    // knobs, the loop row - is dropped, exactly as the mock drops it.
-    const auto gutter = px (8);
-    auto content = getLocalBounds().reduced (px (10));
-
-    headerArea = content.removeFromTop (px (38));
-    content.removeFromTop (gutter);
-
-    meterRailArea = content.removeFromTop (px (186));
-    content.removeFromTop (gutter);
-
-    auto meters = meterRailArea.reduced (px (12), px (8));
-    inputMeterArea = meters.removeFromLeft (px (46));
-    meters.removeFromLeft (px (8));
-    outputMeterArea = meters.removeFromLeft (px (46));
-    meters.removeFromLeft (px (8));
-    readoutArea = meters;
-
-    // A/B stays the largest control in the UI in either mode (design §6), so
-    // it is anchored to the bottom and the scope takes what is left. Its panel
-    // doubles as footerArea so the reference drawer still has something to
-    // hang above.
-    // 112 px, not the mock's 150: at 150 the A/B panel pushed the monitor and
-    // band strips past the bottom edge in a host-sized compact window. Still
-    // the largest control on screen, just no longer the reason the rest of the
-    // strip is clipped.
-    footerArea = content.removeFromBottom (px (112));
-    abSwitchArea = footerArea.reduced (px (10));
-    content.removeFromBottom (gutter);
-
-    monitorArea = content.removeFromBottom (px (96));
-    content.removeFromBottom (gutter);
-    bandSoloArea = content.removeFromBottom (px (96));
-    content.removeFromBottom (gutter);
-
-    workspaceArea = mainScopeArea = content;
-
-    lowerPaneArea = waveformArea = stereoArea = {};
-    sourceFieldArea = loopRowArea = linkButtonArea = knobRowArea = {};
-    loopCellAreas = {};
-    trimKnobAreas = {};
-
-    layOutViewButtons();
-}
-
-void OpenMixAudioProcessorEditor::paintHeader (juce::Graphics& g)
-{
-    const auto& pal = lookAndFeel.getPalette();
-    auto header = headerArea.toFloat();
-
-    omix::materials::drawPanel (g, header, pal);
-
-    // The hairline copper underline of design §5.
-    g.setColour (pal.copper.withAlpha (0.35f));
-    g.fillRect (header.getX(), header.getBottom() - 1.0f, header.getWidth(), 1.0f);
-
-    auto row = header.reduced (pxf (14.0f), 0.0f);
-
-    const auto brandFont = omix::fonts::brand (pxf (25.0f));
-    const auto openWidth = juce::GlyphArrangement::getStringWidth (brandFont, "open");
-
-    omix::materials::drawEngravedText (g, "open", row.removeFromLeft (openWidth),
-                                       brandFont, pal.slate100,
-                                       juce::Justification::centredLeft);
-
-    omix::materials::drawIlluminatedText (g, "Mix", row.removeFromLeft (pxf (54.0f)),
-                                          brandFont, pal.copperBright,
-                                          juce::Justification::centredLeft);
-
-    row.removeFromLeft (pxf (12.0f));
-
-    omix::materials::drawEngravedText (g, "ANALYSIS SUITE", row.removeFromLeft (pxf (140.0f)),
-                                       omix::fonts::sectionHeader (pxf (10.0f)), pal.slate300,
-                                       juce::Justification::centredLeft);
-
-    // Preset field, left-aligned after the wordmark as the mock has it.
-    row.removeFromLeft (pxf (18.0f));
-    auto preset = row.removeFromLeft (pxf (230.0f)).withSizeKeepingCentre (pxf (230.0f), pxf (26.0f));
-    omix::materials::drawWell (g, preset, pal, radiusFor (omix::radius::control));
-    omix::materials::drawIlluminatedText (g, "INIT", preset.reduced (pxf (10.0f), 0.0f),
-                                          omix::fonts::readout (pxf (11.0f)),
-                                          pal.copper, juce::Justification::centredLeft);
-
-    omix::materials::drawEngravedText (g, "v" JucePlugin_VersionString,
-                                       header.removeFromRight (pxf (60.0f)).reduced (pxf (14.0f), 0.0f),
-                                       omix::fonts::controlLabel (pxf (9.0f)), pal.slate300,
-                                       juce::Justification::centredRight);
-
-    paintViewButtons (g);
-}
-
-void OpenMixAudioProcessorEditor::paintCompactHeader (juce::Graphics& g)
-{
-    const auto& pal = lookAndFeel.getPalette();
-    auto header = headerArea.toFloat();
-
-    omix::materials::drawPanel (g, header, pal);
-
-    g.setColour (pal.copper.withAlpha (0.35f));
-    g.fillRect (header.getX(), header.getBottom() - 1.0f, header.getWidth(), 1.0f);
-
-    auto row = header.reduced (pxf (10.0f), 0.0f);
-
-    const auto brandFont = omix::fonts::brand (pxf (16.0f));
-    const auto openWidth = juce::GlyphArrangement::getStringWidth (brandFont, "open");
-
-    omix::materials::drawEngravedText (g, "open", row.removeFromLeft (openWidth),
-                                       brandFont, pal.slate100, juce::Justification::centredLeft);
-    omix::materials::drawIlluminatedText (g, "Mix", row.removeFromLeft (pxf (36.0f)),
-                                          brandFont, pal.copperBright, juce::Justification::centredLeft);
-
-    paintViewButtons (g);
-}
-
-void OpenMixAudioProcessorEditor::paintViewButtons (juce::Graphics& g)
-{
-    const auto& pal = lookAndFeel.getPalette();
-
-    const auto drawToggle = [&] (juce::Rectangle<int> area, const juce::String& text, bool engaged)
-    {
-        if (area.isEmpty())
-            return;
-
-        auto bounds = area.toFloat();
-        omix::materials::drawButton (g, bounds, pal, engaged, false, false, radiusFor (omix::radius::control));
-
-        if (engaged)
-            omix::materials::drawIlluminatedText (g, text, bounds, omix::fonts::controlLabel (pxf (10.0f)),
-                                                  pal.copperBright, juce::Justification::centred);
-        else
-            omix::materials::drawEngravedText (g, text, bounds, omix::fonts::controlLabel (pxf (10.0f)),
-                                               pal.slate300, juce::Justification::centred);
-    };
-
-    // Icon toggles: same chrome as the text ones, glyph in place of the label.
-    // 0.62 leaves the glyph reading as an icon inside a button rather than as
-    // a button-shaped icon - Lucide's own artwork already carries padding, so
-    // going much below this makes a 26 px button hold a 13 px mark.
-    const auto drawIconToggle = [&] (juce::Rectangle<int> area, omix::icons::Icon icon, bool engaged)
-    {
-        if (area.isEmpty())
-            return;
-
-        auto bounds = area.toFloat();
-        omix::materials::drawButton (g, bounds, pal, engaged, false, false, radiusFor (omix::radius::control));
-        omix::icons::draw (g, icon, bounds, engaged ? pal.copperBright : pal.slate100, 0.62f);
-    };
-
-    // Compact drops everything but the way back out.
-    if (! compactMode)
-    {
-        const char* scopeLabels[] { "SPECTR", "WAVE", "VECTOR" };
-        const MainScope scopes[] { MainScope::spectrum, MainScope::waveform, MainScope::stereo };
-
-        for (size_t i = 0; i < scopeButtonAreas.size(); ++i)
-            drawToggle (scopeButtonAreas[i], scopeLabels[i], mainScope == scopes[i]);
-
-        // FULL: the standard "expand to fill" glyph, which is the same one
-        // every video player and OS window control uses - "FULL" as a word
-        // was ambiguous next to COMPACT, since both sound like sizes.
-        drawIconToggle (fullButtonArea, omix::icons::Icon::maximize, fullView);
-
-        // The caret points the way the lower pane will move, as the mock's does.
-        drawIconToggle (lowerButtonArea,
-                        lowerCollapsed ? omix::icons::Icon::chevronUp : omix::icons::Icon::chevronDown,
-                        lowerCollapsed);
-    }
-
-    // COMPACT and its inverse share one button, so the glyph has to say which
-    // way it will go: minimize on the way into the vertical strip, maximize on
-    // the way back out. The old text form could not fit "COMPACT" and "FULL
-    // VIEW" in the same box and clipped the longer one.
-    drawIconToggle (compactButtonArea,
-                    compactMode ? omix::icons::Icon::maximize : omix::icons::Icon::minimize,
-                    compactMode);
-
-    // BYPASS keeps its word. A power glyph is the honest icon for it, but on a
-    // control that silently takes the whole analyser out of circuit, "is that
-    // power or standby or the plugin's own on/off?" is a question the user
-    // should never have to ask mid-session - so this one stays text.
-    if (! bypassButtonArea.isEmpty())
-    {
-        const auto engaged = isBypassed();
-        auto bounds = bypassButtonArea.toFloat();
-
-        // Red-filled when engaged, not the usual copper (mock html line 860:
-        // #E2543A -> #8E2C18, "you're hearing raw passthrough"). correlationWarn
-        // is already that exact #E2543A - reused rather than adding a colour
-        // that would only ever be this one button's.
-        omix::materials::drawButton (g, bounds, pal, engaged, false, false,
-                                     radiusFor (omix::radius::control),
-                                     engaged ? pal.correlationWarn : juce::Colour());
-
-        // Dark text on the lit red face, same as every other engaged toggle's
-        // dark-on-lit label (mock byp.fg: #140D07).
-        if (engaged)
-            omix::materials::drawIlluminatedText (g, "BYPASS", bounds, omix::fonts::controlLabel (pxf (10.0f)),
-                                                  pal.graphite900, juce::Justification::centred);
-        else
-            omix::materials::drawEngravedText (g, "BYPASS", bounds, omix::fonts::controlLabel (pxf (10.0f)),
-                                               pal.slate300, juce::Justification::centred);
-    }
-}
-
-void OpenMixAudioProcessorEditor::paintFooter (juce::Graphics& g)
-{
-    const auto& pal = lookAndFeel.getPalette();
-
-    omix::materials::drawPanel (g, footerArea.toFloat(), pal);
-
-    //== Reference slot ========================================================
-    {
-        auto field = sourceFieldArea.toFloat();
-        omix::materials::drawWell (g, field, pal, radiusFor (omix::radius::well));
-
-        // A file hovering over the window is an offer; the slot says so before
-        // the user lets go.
-        g.setColour (fileDragActive ? pal.copperBright : pal.copper.withAlpha (0.45f));
-        g.drawRoundedRectangle (field.reduced (0.5f), radiusFor (omix::radius::well),
-                                fileDragActive ? 2.0f : 1.0f);
-
-        // What you are hearing, in the mock's position: the clip name when the
-        // reference is monitored, your mix when it is not, and the invitation
-        // when there is nothing to compare against yet.
-        // The slot is 210 mock px wide, which is not enough for the full
-        // invitation - that clipped to "Drop an audio file to compar". The
-        // long form still gets said once, in the note under the footer.
-        const auto text = ! referenceStatus.loaded ? juce::String ("DROP REFERENCE")
-                        : abSwitch.isReferenceSelected() ? referenceStatus.name
-                                                         : juce::String ("YOUR MIX");
-
-        omix::materials::drawIlluminatedText (g, text, field.reduced (pxf (10.0f), 0.0f),
-                                              omix::fonts::readout (pxf (11.0f)),
-                                              referenceStatus.loaded ? pal.copper : pal.slate300,
-                                              juce::Justification::centredLeft,
-                                              referenceStatus.loaded ? 1.0f : 0.0f);
-    }
-
-    {
-        // I / II / III / IV select which loop region the waveform pane below
-        // shows and edits; bar-position storage and pinned notes are
-        // "Transport sync and bar-aligned loops".
-        const auto selected = processorRef.getLoopRegions().getSelected();
-        const auto hasPlayhead = processorRef.getLoopRegions().hasPlayhead();
-        const char* labels[] { "I", "II", "III", "IV" };
-
-        for (int i = 0; i < (int) loopCellAreas.size(); ++i)
-        {
-            auto cell = loopCellAreas[(size_t) i].toFloat();
-            const auto engaged = i == selected;
-
-            omix::materials::drawButton (g, cell, pal, engaged, false, false, radiusFor (omix::radius::control));
-
-            // No playhead (standalone / offline render): bar alignment can't
-            // mean anything, so the controls that pick a bar-stored loop
-            // point grey out rather than pretend to still work (spec §4).
-            if (engaged)
-                omix::materials::drawIlluminatedText (g, labels[i], cell, omix::fonts::brand (pxf (12.0f)),
-                                                      hasPlayhead ? pal.graphite900 : pal.graphite900.withAlpha (omix::alpha::dimmedNoPlayhead),
-                                                      juce::Justification::centred);
-            else
-                omix::materials::drawEngravedText (g, labels[i], cell, omix::fonts::brand (pxf (12.0f)),
-                                                   hasPlayhead ? pal.slate300 : pal.slate300.withAlpha (omix::alpha::dimmedNoPlayhead),
-                                                   juce::Justification::centred);
-        }
-
-        // LINK: analyse the reference alongside the mix. Engaged is the loud
-        // state here because it is what puts a second curve on the scope.
-        auto link = linkButtonArea.toFloat();
-        omix::materials::drawButton (g, link, pal, linkEnabled, false, false, radiusFor (omix::radius::control));
-
-        // A real link glyph rather than the ⇄ arrows: those read as "swap",
-        // which is what A/B does, and this button is the opposite - it puts
-        // both curves on screen at once.
-        omix::icons::draw (g, omix::icons::Icon::link, link,
-                           linkEnabled ? pal.copperBright : pal.slate300, 0.6f);
-
-        // LINK's alignment pass failed to find a confident match: spectrum
-        // linking above still ran, but playback isn't following the
-        // transport - a small warn-colored dot says so without a second
-        // control to remember, same "additive, not a separate readout"
-        // spirit as the rest of LINK.
-        if (linkEnabled && alignmentFailed)
-        {
-            const auto dot = link.removeFromTop (link.getHeight() * 0.34f).removeFromRight (link.getWidth() * 0.34f);
-            g.setColour (pal.correlationWarn);
-            g.fillEllipse (dot.reduced (dot.getWidth() * 0.15f));
-        }
-    }
-
-    //== Analyzer trims ========================================================
-    // TILT stays inert - the slope toolbar in the analyzer already owns tilt,
-    // and a second control for the same value would just be confusing.
-    // SMOOTH, RANGE and AVG WIN are live drags (ticket "Analyzer trims and
-    // readouts"); trimKnobAreas is computed once in layOutChassis so this
-    // paint and mouseDown/mouseDrag agree on where they are.
-    {
-        const struct { const char* label; juce::String value; float proportion; } trims[]
-        {
-            { "TILT",    "+1.4 dB", 0.62f },
-            { "SMOOTH",  omix::SpectrumEngine::smoothOctaveLabel (smoothProportion), smoothProportion },
-            { "RANGE",   juce::String (juce::roundToInt (omix::SpectrumEngine::rangeDbFor (rangeProportion))) + " dB", rangeProportion },
-            { "AVG WIN", juce::String (omix::SpectrumEngine::averageWindowSecondsFor (avgWinProportion), 1) + " s", avgWinProportion }
-        };
-
-        for (size_t i = 0; i < std::size (trims); ++i)
-        {
-            const auto& trim = trims[i];
-            auto group = trimKnobAreas[i].toFloat();
-
-            // 48 rather than 38: these are drag targets, and at the default
-            // window size a 38 mock-px knob lands at 30 real px - small for a
-            // control you nudge by feel while listening. This is also the only
-            // knob in the plugin, so there is room to give it presence.
-            const auto knobSize = pxf (48.0f);
-            auto knob = group.removeFromLeft (knobSize).withSizeKeepingCentre (knobSize, knobSize);
-            omix::materials::drawKnob (g, knob, pal, trim.proportion);
-
-            group.removeFromLeft (pxf (10.0f));   // knob-to-label gap, was folded into the text inset
-
-            // Label over value, with a gap: the two used to share a 32 px box
-            // split 14/18, which put the value's cap-height straight under the
-            // label's baseline.
-            auto text = group.withSizeKeepingCentre (group.getWidth(), pxf (38.0f));
-            omix::materials::drawEngravedText (g, trim.label, text.removeFromTop (pxf (14.0f)),
-                                               omix::fonts::controlLabel (pxf (9.5f)), pal.slate300,
-                                               juce::Justification::centredLeft);
-            text.removeFromTop (pxf (4.0f));
-            omix::materials::drawIlluminatedText (g, trim.value, text.removeFromTop (pxf (16.0f)),
-                                                  omix::fonts::readout (pxf (12.0f)), pal.copper,
-                                                  juce::Justification::centredLeft);
-        }
-    }
-
-    paintLoudnessReadouts (g, readoutArea.toFloat(), 5);
-
-    //== Reference gain / sample-rate note =====================================
-    if (referenceStatus.loaded || referenceStatus.message.isNotEmpty())
-    {
-        auto note = juce::Rectangle<float> (abSwitchArea.getX(), (float) footerArea.getBottom() - pxf (16.0f),
-                                            (float) (readoutArea.getX() - abSwitchArea.getX()), pxf (12.0f));
-
-        const auto text = referenceStatus.loaded
-                            ? "GAIN " + juce::String (referenceStatus.gainDb, 1) + " dB"
-                                  + (referenceStatus.message.isEmpty() ? juce::String()
-                                                                       : "   " + referenceStatus.message)
-                            : referenceStatus.message;
-
-        omix::materials::drawEngravedText (g, text, note, omix::fonts::readout (pxf (9.0f)),
-                                           pal.slate300, juce::Justification::centredRight);
-    }
-}
-
-void OpenMixAudioProcessorEditor::paintLoudnessReadouts (juce::Graphics& g, juce::Rectangle<float> area, int columns)
-{
-    if (area.isEmpty())
-        return;
-
-    const auto& pal = lookAndFeel.getPalette();
-
-    // A loudness figure only exists once the gate has something to measure;
-    // until then the readout says so rather than inventing a number.
-    const auto& loud = meterSnapshot.loudness;
-
-    const auto lufs = [] (float value)
-    {
-        return value > omix::LoudnessEngine::silence ? juce::String (value, 1) : juce::String ("--.-");
-    };
-
-    const auto db = [] (float value)
-    {
-        return value > -100.0f ? juce::String (value, 1) : juce::String ("--.-");
-    };
-
-    const struct { const char* label; juce::String value; juce::Colour colour; } readouts[]
-    {
-        { "PEAK",      db (loud.samplePeakDb),     pal.copper        },
-        { "TRUE PEAK", db (loud.truePeakDb),       pal.dataTertiary  },
-        { "LUFS S",    lufs (loud.shortTermLufs),  pal.copper        },
-        { "LUFS I",    lufs (loud.integratedLufs), pal.copper        },
-        { "PLR",       juce::String (loud.plr, 1), pal.correlationOk }
-    };
-
-    // One row in the footer, a grid in compact - the figures are the same, only
-    // the shape of the space they are given differs.
-    if (columns >= (int) std::size (readouts))
-    {
-        auto well = area.withSizeKeepingCentre (area.getWidth(), pxf (58.0f));
-        omix::materials::drawWell (g, well, pal, radiusFor (omix::radius::well));
-
-        auto row = well.reduced (pxf (4.0f), pxf (9.0f));
-        const auto cellWidth = row.getWidth() / (float) std::size (readouts);
-
-        for (const auto& r : readouts)
-        {
-            // 10 px of side inset, not 14: five cells in one well were each
-            // giving up 28 px to padding, which is what pushed "TRUE PEAK"
-            // into wrapping distance of its own cell edge.
-            auto cell = row.removeFromLeft (cellWidth).reduced (pxf (10.0f), 0.0f);
-
-            omix::materials::drawEngravedText (g, r.label, cell.removeFromTop (pxf (12.0f)),
-                                               omix::fonts::controlLabel (pxf (9.5f)), pal.slate300,
-                                               juce::Justification::centredLeft);
-            cell.removeFromTop (pxf (4.0f));   // label sat directly on the figure's cap-height
-            omix::materials::drawIlluminatedText (g, r.value, cell,
-                                                  omix::fonts::readout (pxf (16.0f)), r.colour,
-                                                  juce::Justification::centredLeft);
-        }
-
-        return;
-    }
-
-    const auto gap = pxf (5.0f);
-    const auto cellWidth = (area.getWidth() - gap * (float) (columns - 1)) / (float) columns;
-    const auto cellHeight = pxf (34.0f);
-
-    for (size_t i = 0; i < std::size (readouts); ++i)
-    {
-        const auto column = (int) i % columns;
-        const auto rowIndex = (int) i / columns;
-
-        juce::Rectangle<float> cell (area.getX() + (float) column * (cellWidth + gap),
-                                     area.getY() + (float) rowIndex * (cellHeight + gap),
-                                     cellWidth, cellHeight);
-
-        if (cell.getBottom() > area.getBottom())
-            break;
-
-        omix::materials::drawWell (g, cell, pal, radiusFor (omix::radius::control));
-
-        auto text = cell.reduced (pxf (8.0f), pxf (4.0f));
-        omix::materials::drawEngravedText (g, readouts[i].label, text.removeFromTop (pxf (11.0f)),
-                                           omix::fonts::controlLabel (pxf (9.0f)), pal.slate300,
-                                           juce::Justification::centredLeft);
-        omix::materials::drawIlluminatedText (g, readouts[i].value, text,
-                                              omix::fonts::readout (pxf (13.0f)), readouts[i].colour,
-                                              juce::Justification::centredLeft);
-    }
-}
-
-void OpenMixAudioProcessorEditor::paintMeterRail (juce::Graphics& g)
-{
-    // FULL takes the rail's rectangle away entirely; nothing to draw.
-    if (meterRailArea.isEmpty())
-        return;
-
-    // Bypassed: same desaturate-and-dim the mock applies to the whole
-    // workspace (html bypassFilter). isBypassed() is a single param read, so
-    // computing the dimmed copy here rather than caching it costs nothing.
-    const auto pal = isBypassed() ? lookAndFeel.getPalette().bypassedDim() : lookAndFeel.getPalette();
-
-    omix::materials::drawPanel (g, meterRailArea.toFloat(), pal);
-
-    // The printed scale sits between the two bars so it reads for both, and it
-    // is drawn from the same floor and ceiling the bars use — a scale that
-    // disagrees with its meter is worse than no scale.
-    const auto drawColumn = [&] (juce::Rectangle<int> area, const char* label,
-                                 float levelDb, float holdDb, bool scaleOnLeft)
-    {
-        auto column = area.toFloat();
-
-        omix::materials::drawEngravedText (g, label, column.removeFromTop (pxf (16.0f)),
-                                           omix::fonts::controlLabel (pxf (9.0f)),
-                                           pal.slate300, juce::Justification::centred);
-
-        omix::materials::drawIlluminatedText (g, levelDb > -100.0f ? juce::String (levelDb, 1) : "--.-",
-                                              column.removeFromBottom (pxf (14.0f)),
-                                              omix::fonts::readout (pxf (10.0f)), pal.copper,
-                                              juce::Justification::centred);
-
-        omix::materials::drawWell (g, column, pal, radiusFor (omix::radius::control));
-
-        auto scale = scaleOnLeft ? column.removeFromLeft (pxf (22.0f))
-                                 : column.removeFromRight (pxf (22.0f));
-        omix::materials::drawMeterScale (g, scale.reduced (pxf (2.0f), pxf (4.0f)), pal);
-        omix::materials::drawMeter (g, column.reduced (pxf (4.0f)), pal, levelDb, holdDb);
-    };
-
-    drawColumn (inputMeterArea,  "IN",  meterSnapshot.inputLevelDb,  meterSnapshot.inputHoldDb,  true);
-    drawColumn (outputMeterArea, "OUT", meterSnapshot.outputLevelDb, meterSnapshot.outputHoldDb, false);
-}
-
-void OpenMixAudioProcessorEditor::paintLowerPanePlaceholders (juce::Graphics&)
-{
-    // Band solo (ticket "Band isolation") and the monitor section (ticket
-    // "Monitor section") are both real child components now (bandSoloView,
-    // monitorSection), not placeholders - nothing left to draw here.
-}
-
 void OpenMixAudioProcessorEditor::paint (juce::Graphics& g)
 {
     const auto& pal = lookAndFeel.getPalette();
@@ -967,14 +352,16 @@ void OpenMixAudioProcessorEditor::paint (juce::Graphics& g)
     if (gallery.isVisible())
         return;
 
+    const ChassisPainter chassisPainter (pal, pxf (1.0f), layout);
+
     if (compactMode)
     {
         // The vertical strip: header, meters + readouts, then the panel behind
         // A/B. Everything else in compact is a child component drawing itself.
-        paintCompactHeader (g);
-        paintMeterRail (g);
-        paintLoudnessReadouts (g, readoutArea.toFloat(), 2);
-        omix::materials::drawPanel (g, footerArea.toFloat(), pal, true);
+        chassisPainter.paintCompactHeader (g, isBypassed());
+        chassisPainter.paintMeterRail (g, meterSnapshot, isBypassed());
+        chassisPainter.paintLoudnessReadouts (g, layout.readoutArea.toFloat(), 2, meterSnapshot.loudness);
+        omix::materials::drawPanel (g, layout.footerArea.toFloat(), pal, true);
         return;
     }
 
@@ -983,17 +370,20 @@ void OpenMixAudioProcessorEditor::paint (juce::Graphics& g)
     // Seams: between header/workspace, workspace/footer, and either side of the
     // panes the workspace is divided into. The rail's seam only exists while
     // the rail does (FULL takes it).
-    drawSeam (g, { headerArea.getX(), headerArea.getBottom(), headerArea.getWidth(), gutter }, false);
-    drawSeam (g, { footerArea.getX(), footerArea.getY() - gutter, footerArea.getWidth(), gutter }, false);
+    drawSeam (g, { layout.headerArea.getX(), layout.headerArea.getBottom(), layout.headerArea.getWidth(), gutter }, false);
+    drawSeam (g, { layout.footerArea.getX(), layout.footerArea.getY() - gutter, layout.footerArea.getWidth(), gutter }, false);
 
-    if (! meterRailArea.isEmpty())
-        drawSeam (g, { workspaceArea.getRight() - meterRailArea.getWidth() - gutter, workspaceArea.getY(),
-                       gutter, workspaceArea.getHeight() }, true);
+    if (! layout.meterRailArea.isEmpty())
+        drawSeam (g, { layout.workspaceArea.getRight() - layout.meterRailArea.getWidth() - gutter, layout.workspaceArea.getY(),
+                       gutter, layout.workspaceArea.getHeight() }, true);
 
-    paintHeader (g);
-    paintMeterRail (g);
-    paintLowerPanePlaceholders (g);
-    paintFooter (g);
+    const std::array<bool, 3> scopeEngaged { mainScope == MainScope::spectrum,
+                                             mainScope == MainScope::waveform,
+                                             mainScope == MainScope::stereo };
+
+    chassisPainter.paintHeader (g, isBypassed(), scopeEngaged);
+    chassisPainter.paintMeterRail (g, meterSnapshot, isBypassed());
+    chassisPainter.paintFooter (g, footerState(), meterSnapshot);
 
     // The rest of the workspace is drawn by its scope children: the spectrum on
     // top, oscilloscope and vectorscope sharing the lower row.
@@ -1002,51 +392,45 @@ void OpenMixAudioProcessorEditor::paint (juce::Graphics& g)
 void OpenMixAudioProcessorEditor::layOutReferenceDrawer()
 {
     // Open, the drawer overlays the workspace above the footer — that's the
-    // point of a drop-down. Collapsed, it used to keep the same full footer
-    // width at a fixed 50 px tall, which opaquely painted over (and ate
-    // clicks meant for) the last ~40 px of the meter rail, waveform and
-    // stereo views sitting directly above it. Collapsed, it shrinks to just
-    // the caret's own square instead, so it can't cover anything else.
+    // point of a drop-down. Closed, it's hidden entirely (see
+    // ReferenceDrawer::setOpen), so there's nothing to lay out.
     const auto isOpen = referenceDrawer.isOpen();
-    juce::Rectangle<int> bounds;
 
     if (isOpen)
     {
-        const auto height = omix::ReferenceDrawer::openHeightFor (footerArea.getWidth());
-        bounds = { footerArea.getX(), footerArea.getY() - height, footerArea.getWidth(), height };
-    }
-    else
-    {
-        const auto square = omix::ReferenceDrawer::collapsedSquare();
-        bounds = { footerArea.getX(), footerArea.getY() - square, square, square };
-    }
+        const auto height = omix::ReferenceDrawer::openHeightFor (layout.footerArea.getWidth());
+        juce::Rectangle<int> bounds { layout.footerArea.getX(), layout.footerArea.getY() - height,
+                                      layout.footerArea.getWidth(), height };
 
-    // Only an actual open/close toggle animates; a window resize while the
-    // drawer is already open (or closed) just re-lays-out at the new size -
-    // gliding it there too would fight the resize the user is doing by hand.
-    if (isOpen != referenceDrawerWasOpen && getWidth() > 0)
-        juce::Desktop::getInstance().getAnimator().animateComponent (&referenceDrawer, bounds, 1.0f, 150, false, 1.0, 1.0);
-    else
-        referenceDrawer.setBounds (bounds);
+        // Only an actual open/close toggle animates; a window resize while
+        // the drawer is already open just re-lays-out at the new size -
+        // gliding it there too would fight the resize the user is doing by
+        // hand.
+        if (isOpen != referenceDrawerWasOpen && getWidth() > 0)
+            juce::Desktop::getInstance().getAnimator().animateComponent (&referenceDrawer, bounds, 1.0f, 150, false, 1.0, 1.0);
+        else
+            referenceDrawer.setBounds (bounds);
+
+        referenceDrawer.toFront (false);
+    }
 
     referenceDrawerWasOpen = isOpen;
-    referenceDrawer.toFront (false);
 }
 
 juce::Rectangle<int> OpenMixAudioProcessorEditor::areaForScope (MainScope scope) const
 {
     // Compact has room for one scope, and the mock gives it to the spectrum.
     if (compactMode)
-        return scope == MainScope::spectrum ? mainScopeArea : juce::Rectangle<int>();
+        return scope == MainScope::spectrum ? layout.mainScopeArea : juce::Rectangle<int>();
 
     if (scope == mainScope)
-        return mainScopeArea;
+        return layout.mainScopeArea;
 
     // The two scopes that were not promoted fill the lower row's slots in
     // their default order, so promoting a mini drops the old main into the
     // slot the promoted one vacated.
     const MainScope order[] { MainScope::spectrum, MainScope::waveform, MainScope::stereo };
-    const juce::Rectangle<int> slots[] { waveformArea, stereoArea };
+    const juce::Rectangle<int> slots[] { layout.waveformArea, layout.stereoArea };
     size_t slot = 0;
 
     for (const auto candidate : order)
@@ -1074,8 +458,8 @@ void OpenMixAudioProcessorEditor::applyViewVisibility()
     stereoView.setVisible (! areaForScope (MainScope::stereo).isEmpty());
     updateWaveformPaneMode();
 
-    bandSoloView.setVisible (! bandSoloArea.isEmpty());
-    monitorSection.setVisible (! monitorArea.isEmpty());
+    bandSoloView.setVisible (! layout.bandSoloArea.isEmpty());
+    monitorSection.setVisible (! layout.monitorArea.isEmpty());
 }
 
 void OpenMixAudioProcessorEditor::setMainScope (MainScope scope)
@@ -1086,6 +470,7 @@ void OpenMixAudioProcessorEditor::setMainScope (MainScope scope)
     mainScope = scope;
     resized();
     repaint();
+    updateExpandButtons();
 }
 
 void OpenMixAudioProcessorEditor::setFullView (bool shouldBeFull)
@@ -1093,13 +478,14 @@ void OpenMixAudioProcessorEditor::setFullView (bool shouldBeFull)
     fullView = shouldBeFull;
     resized();
     repaint();
+    updateExpandButtons();
 }
 
-void OpenMixAudioProcessorEditor::setLowerCollapsed (bool shouldCollapse)
+void OpenMixAudioProcessorEditor::updateExpandButtons()
 {
-    lowerCollapsed = shouldCollapse;
-    resized();
-    repaint();
+    spectrum.setFullViewEngaged (fullView && mainScope == MainScope::spectrum);
+    waveformView.setFullViewEngaged (fullView && mainScope == MainScope::waveform);
+    stereoView.setFullViewEngaged (fullView && mainScope == MainScope::stereo);
 }
 
 void OpenMixAudioProcessorEditor::setCompactMode (bool shouldBeCompact)
@@ -1135,21 +521,22 @@ void OpenMixAudioProcessorEditor::applySizeConstraints()
 
 void OpenMixAudioProcessorEditor::resized()
 {
-    if (compactMode)
-        layOutCompact();
-    else
-        layOutChassis();
+    layout = compactMode ? computeCompactLayout (getLocalBounds(), pxf (1.0f))
+                         : computeChassisLayout (getLocalBounds(), pxf (1.0f), fullView);
 
     spectrum.setBounds (areaForScope (MainScope::spectrum));
+    spectrum.setPromoted (mainScope == MainScope::spectrum);
 
     const auto waveformSlot = areaForScope (MainScope::waveform);
     waveformView.setBounds (waveformSlot);
     fullTrackWaveformView.setBounds (waveformSlot);
+    waveformView.setPromoted (mainScope == MainScope::waveform);
 
     stereoView.setBounds (areaForScope (MainScope::stereo));
-    abSwitch.setBounds (abSwitchArea);
-    monitorSection.setBounds (monitorArea);
-    bandSoloView.setBounds (bandSoloArea);
+    stereoView.setPromoted (mainScope == MainScope::stereo);
+    abSwitch.setBounds (layout.abSwitchArea);
+    monitorSection.setBounds (layout.monitorArea);
+    bandSoloView.setBounds (layout.bandSoloArea);
     applyViewVisibility();
     layOutReferenceDrawer();
 
@@ -1166,13 +553,20 @@ void OpenMixAudioProcessorEditor::resized()
 //==============================================================================
 void OpenMixAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 {
+    // Hand-rolled hit-testing over layout.*Area rects (a full Component per
+    // region is out of scope here) — an ordered chain of early returns, one
+    // region per block, checked in this fixed order. None of these rects
+    // overlap in the current chassis layout, so order doesn't change which
+    // one wins; it's kept stable anyway so a future overlapping rect fails
+    // loud rather than silently picking the wrong handler.
+
     //== Scope selector and view modes ========================================
     {
         const MainScope scopes[] { MainScope::spectrum, MainScope::waveform, MainScope::stereo };
 
-        for (size_t i = 0; i < scopeButtonAreas.size(); ++i)
+        for (size_t i = 0; i < layout.scopeButtonAreas.size(); ++i)
         {
-            if (scopeButtonAreas[i].contains (event.getPosition()))
+            if (layout.scopeButtonAreas[i].contains (event.getPosition()))
             {
                 setMainScope (scopes[i]);
                 return;
@@ -1180,61 +574,50 @@ void OpenMixAudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
         }
     }
 
-    if (fullButtonArea.contains (event.getPosition()))
-    {
-        setFullView (! fullView);
-        return;
-    }
-
-    if (lowerButtonArea.contains (event.getPosition()))
-    {
-        setLowerCollapsed (! lowerCollapsed);
-        return;
-    }
-
-    if (compactButtonArea.contains (event.getPosition()))
+    //== Header toggles ========================================================
+    if (layout.compactButtonArea.contains (event.getPosition()))
     {
         setCompactMode (! compactMode);
         return;
     }
 
-    if (bypassButtonArea.contains (event.getPosition()))
+    if (layout.bypassButtonArea.contains (event.getPosition()))
     {
         toggleBypass();
         return;
     }
 
-    if (sourceFieldArea.contains (event.getPosition()))
+    //== Footer: reference source, LINK, loop cells ===========================
+    if (layout.sourceFieldArea.contains (event.getPosition()))
     {
-        chooseReferenceFile();
+        referenceDrawer.setOpen (! referenceDrawer.isOpen());
         return;
     }
 
-    if (linkButtonArea.contains (event.getPosition()))
+    if (layout.linkButtonArea.contains (event.getPosition()))
     {
         setLinkEnabled (! linkEnabled);
         return;
     }
 
-    for (int i = 0; i < (int) loopCellAreas.size(); ++i)
+    for (int i = 0; i < (int) layout.loopCellAreas.size(); ++i)
     {
-        if (loopCellAreas[(size_t) i].contains (event.getPosition()))
+        if (layout.loopCellAreas[(size_t) i].contains (event.getPosition()))
         {
             processorRef.getLoopRegions().setSelected (i);
-            repaint (footerArea);
-            repaint (waveformArea);
+            repaint (layout.footerArea);
+            repaint (layout.waveformArea);
             return;
         }
     }
 
-    // Analyzer trims: index 0 (TILT) has no engine parameter yet and stays
-    // inert, per the comment beside trimKnobAreas.
-    for (int i = 1; i < (int) trimKnobAreas.size(); ++i)
+    //== Analyzer trims: SMOOTH (0), RANGE (1), AVG WIN (2) ====================
+    for (int i = 0; i < (int) layout.trimKnobAreas.size(); ++i)
     {
-        if (trimKnobAreas[(size_t) i].contains (event.getPosition()))
+        if (layout.trimKnobAreas[(size_t) i].contains (event.getPosition()))
         {
             draggingTrimKnob = i;
-            trimDragStartProportion = i == 1 ? smoothProportion : i == 2 ? rangeProportion : avgWinProportion;
+            trimDragStartProportion = i == 0 ? smoothProportion : i == 1 ? rangeProportion : avgWinProportion;
             processorRef.getUndoManager().beginNewTransaction ("Adjust analyzer trim");
             return;
         }
@@ -1253,12 +636,12 @@ void OpenMixAudioProcessorEditor::mouseDrag (const juce::MouseEvent& event)
 
     // Coalesced into the one transaction mouseDown opened, the same
     // gesture-drag-is-one-undo-step convention SpectrumView's target line uses.
-    const auto before = draggingTrimKnob == 1 ? smoothProportion
-                       : draggingTrimKnob == 2 ? rangeProportion
+    const auto before = draggingTrimKnob == 0 ? smoothProportion
+                       : draggingTrimKnob == 1 ? rangeProportion
                                                 : avgWinProportion;
     processorRef.getUndoManager().perform (new SetTrimProportionAction (*this, draggingTrimKnob, before, proportion));
 
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 void OpenMixAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
@@ -1268,13 +651,13 @@ void OpenMixAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
 
 void OpenMixAudioProcessorEditor::setTrimProportionDirect (int knobIndex, float proportion)
 {
-    if (knobIndex == 1)      smoothProportion = proportion;
-    else if (knobIndex == 2) rangeProportion  = proportion;
-    else if (knobIndex == 3) avgWinProportion = proportion;
+    if (knobIndex == 0)      smoothProportion = proportion;
+    else if (knobIndex == 1) rangeProportion  = proportion;
+    else if (knobIndex == 2) avgWinProportion = proportion;
     else                     return;
 
     applyTrimProportion (knobIndex, proportion);
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 void OpenMixAudioProcessorEditor::applyTrimProportion (int knobIndex, float proportion)
@@ -1282,12 +665,12 @@ void OpenMixAudioProcessorEditor::applyTrimProportion (int knobIndex, float prop
     // SMOOTH and AVG WIN drive the analysis-thread engines directly (mix and
     // reference alike, so the comparison stays meaningful); RANGE only ever
     // affected how the scope draws, so it goes straight to the view.
-    if (knobIndex == 1)
+    if (knobIndex == 0)
         processorRef.getAnalysisEngine().setSpectrumSmoothingFractionOctave (
             omix::SpectrumEngine::smoothFractionOctaveFor (proportion));
-    else if (knobIndex == 2)
+    else if (knobIndex == 1)
         spectrum.setDisplayRangeDb (omix::SpectrumEngine::rangeDbFor (proportion));
-    else if (knobIndex == 3)
+    else if (knobIndex == 2)
         processorRef.getAnalysisEngine().setSpectrumAverageWindowSeconds (
             omix::SpectrumEngine::averageWindowSecondsFor (proportion));
 }
@@ -1327,7 +710,7 @@ void OpenMixAudioProcessorEditor::updateWaveformPaneMode()
         }
     }
 
-    repaint (waveformArea);
+    repaint (layout.waveformArea);
 }
 
 bool OpenMixAudioProcessorEditor::isBypassed() const noexcept
@@ -1345,7 +728,32 @@ void OpenMixAudioProcessorEditor::toggleBypass()
     param->setValueNotifyingHost (isBypassed() ? 0.0f : 1.0f);
     param->endChangeGesture();
 
-    repaint (headerArea);
+    repaint (layout.headerArea);
+}
+
+ChassisFooterState OpenMixAudioProcessorEditor::footerState() const
+{
+    ChassisFooterState state;
+
+    state.fileDragActive = fileDragActive;
+
+    state.referenceLoaded = referenceStatus.loaded;
+    state.referenceName = referenceStatus.name;
+    state.referenceMessage = referenceStatus.message;
+    state.referenceGainDb = referenceStatus.gainDb;
+    state.referenceSelected = abSwitch.isReferenceSelected();
+
+    state.selectedLoop = processorRef.getLoopRegions().getSelected();
+    state.hasPlayhead = processorRef.getLoopRegions().hasPlayhead();
+
+    state.linkEnabled = linkEnabled;
+    state.alignmentFailed = alignmentFailed;
+
+    state.smoothProportion = smoothProportion;
+    state.rangeProportion = rangeProportion;
+    state.avgWinProportion = avgWinProportion;
+
+    return state;
 }
 
 void OpenMixAudioProcessorEditor::setLinkEnabled (bool shouldLink)
@@ -1358,6 +766,8 @@ void OpenMixAudioProcessorEditor::setLinkEnabled (bool shouldLink)
     // gates spectrum comparison exactly as it always has, confident match or not.
     processorRef.getReferencePlayer().setAnalysisEnabled (shouldLink);
     spectrum.setLinkEnabled (shouldLink);
+    stereoView.setLinkEnabled (shouldLink);
+    waveformView.setLinkEnabled (shouldLink);
 
     if (shouldLink)
         triggerAlignment();
@@ -1372,7 +782,7 @@ void OpenMixAudioProcessorEditor::setLinkEnabled (bool shouldLink)
         alignmentFailed = false;
     }
 
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 void OpenMixAudioProcessorEditor::triggerAlignment()
@@ -1396,27 +806,10 @@ void OpenMixAudioProcessorEditor::triggerAlignment()
                                                         processorRef.getTransportInfo().timeInSeconds);
 }
 
-void OpenMixAudioProcessorEditor::chooseReferenceFile()
-{
-    auto& player = processorRef.getReferencePlayer();
-
-    fileChooser = std::make_unique<juce::FileChooser> ("Load reference",
-                                                       juce::File::getSpecialLocation (juce::File::userMusicDirectory),
-                                                       player.getReadableFormatsWildcard());
-
-    fileChooser->launchAsync (juce::FileBrowserComponent::openMode
-                                  | juce::FileBrowserComponent::canSelectFiles,
-                              [this] (const juce::FileChooser& chooser)
-                              {
-                                  if (const auto file = chooser.getResult(); file != juce::File())
-                                      loadReference (file);
-                              });
-}
-
 void OpenMixAudioProcessorEditor::loadReference (const juce::File& file)
 {
     processorRef.getReferencePlayer().load (file);
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 bool OpenMixAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
@@ -1433,13 +826,13 @@ bool OpenMixAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArra
 void OpenMixAudioProcessorEditor::fileDragEnter (const juce::StringArray&, int, int)
 {
     fileDragActive = true;
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 void OpenMixAudioProcessorEditor::fileDragExit (const juce::StringArray&)
 {
     fileDragActive = false;
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 void OpenMixAudioProcessorEditor::filesDropped (const juce::StringArray& files, int, int)
@@ -1458,7 +851,7 @@ void OpenMixAudioProcessorEditor::filesDropped (const juce::StringArray& files, 
         }
     }
 
-    repaint (footerArea);
+    repaint (layout.footerArea);
 }
 
 bool OpenMixAudioProcessorEditor::keyPressed (const juce::KeyPress& key)

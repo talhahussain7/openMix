@@ -9,7 +9,6 @@ namespace omix
 const std::array<MonitorSection::ModeEntry, MonitorSection::numModes> MonitorSection::modeButtons {{
     { MonitorProcessor::Mode::stereo, "STEREO" },
     { MonitorProcessor::Mode::mono,   "MONO"   },
-    { MonitorProcessor::Mode::mid,    "MID"    },
     { MonitorProcessor::Mode::side,   "SIDE"   }
 }};
 
@@ -92,7 +91,7 @@ void MonitorSection::paint (juce::Graphics& g)
     omix::materials::drawPanel (g, getLocalBounds().toFloat(), pal);
 
     omix::materials::drawEngravedText (g, "MONITOR", headerArea.toFloat(),
-                                       omix::fonts::sectionHeader (headerFontHeight), pal.slate300,
+                                       omix::fonts::sectionHeader (10.0f), pal.slate300,
                                        juce::Justification::centredLeft);
 
     for (int i = 0; i < numModes; ++i)

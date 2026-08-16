@@ -30,7 +30,6 @@ public:
     {
         stereo,
         mono,
-        mid,
         side
     };
 
@@ -63,15 +62,6 @@ public:
                     const auto sum = 0.5f * (left[i] + right[i]);
                     left[i] = sum;
                     right[i] = sum;
-                }
-                break;
-
-            case Mode::mid:
-                for (int i = 0; i < numSamples; ++i)
-                {
-                    const auto mid = 0.5f * (left[i] + right[i]);
-                    left[i] = mid;
-                    right[i] = mid;
                 }
                 break;
 

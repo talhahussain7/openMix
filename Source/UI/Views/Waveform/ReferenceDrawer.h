@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Fonts.h"
-#include "IconPaths.h"
 #include "ReferencePlayer.h"
 #include "Theme.h"
 
@@ -21,8 +20,9 @@ namespace omix
     modes; LUFS MATCH is a one-shot calibration - pressing it briefly measures
     the active slot against the mix's short-term loudness and writes the
     result as a fixed gain, the same as dialing GAIN by hand; BLIND withholds
-    slot identity until REVEAL is pressed. The whole thing collapses behind
-    its caret so the footer does not have to carry it open all the time.
+    slot identity until REVEAL is pressed. The whole thing collapses to
+    nothing (hidden) so the footer does not have to carry it open all the
+    time - the footer's source field toggles it open/closed instead.
 */
 class ReferenceDrawer final : public juce::Component,
                               private juce::Timer
@@ -32,6 +32,7 @@ public:
         : player (playerIn), palette (paletteIn)
     {
         setInterceptsMouseClicks (true, true);
+        setVisible (open);   // starts closed, and closed means fully hidden now (no pill to show)
         startTimerHz (15);   // slot metadata (loading -> loaded) is not a per-frame concern
     }
 
@@ -51,6 +52,7 @@ public:
             return;
 
         open = shouldBeOpen;
+        setVisible (open);   // no toggle chrome left when collapsed, so there is nothing to draw
         resized();
         repaint();
 
@@ -60,13 +62,6 @@ public:
 
     /** Height needed when open, given the width the caller has assigned. */
     static int openHeightFor (int /*width*/) noexcept { return rowHeight * 3 + padding * 4; }
-
-    /** Collapsed footprint - the caret alone, not the full-width bar the open
-        drawer needs. Sized to draw over nothing but itself: the caller
-        anchors it at the same corner rather than stretching it across the
-        footer, so it can't paint over the meter rail or the waveform/stereo
-        panes sitting just above the footer. */
-    static int collapsedSquare() noexcept { return rowHeight + padding * 2; }
 
     void paint (juce::Graphics& g) override
     {
@@ -110,17 +105,18 @@ public:
 
         bounds.removeFromTop (padding);
         gainRow = bounds.removeFromTop (rowHeight);
-        gainValueArea = gainRow.removeFromRight (gainRow.getHeight() * 2);
+
+        auto gainControls = gainRow;
+        gainControls.removeFromLeft (50);
+        autoButtonArea = gainControls.removeFromLeft (56);
+        gainControls.removeFromLeft (padding);
+        gainValueArea = gainControls.removeFromRight (70);
+        gainControls.removeFromRight (padding);
+        gainFillArea = gainControls;
     }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
-        if (caretArea.contains (e.getPosition()))
-        {
-            setOpen (! open);
-            return;
-        }
-
         if (! open)
             return;
 
@@ -166,10 +162,17 @@ public:
 
         for (int i = 0; i < visiblePerPage; ++i)
         {
+            const auto slotIndex = pageStart + i;
+
+            if (removeButtonAreas[(size_t) i].contains (e.getPosition()) && player.getSlotStatus (slotIndex).loaded)
+            {
+                player.clearSlot (slotIndex);
+                repaint();
+                return;
+            }
+
             if (slotAreas[(size_t) i].contains (e.getPosition()))
             {
-                const auto slotIndex = pageStart + i;
-
                 if (e.mods.isPopupMenu())
                     chooseFileFor (slotIndex);
                 else if (player.getSlotStatus (slotIndex).loaded)
@@ -181,7 +184,14 @@ public:
             }
         }
 
-        if (gainValueArea.contains (e.getPosition()))
+        if (autoButtonArea.contains (e.getPosition()))
+        {
+            player.clearManualGain (player.getActiveSlot());   // back to auto / LUFS MATCH
+            repaint (gainRow);
+            return;
+        }
+
+        if (gainValueArea.contains (e.getPosition()) || gainFillArea.contains (e.getPosition()))
         {
             if (e.mods.isPopupMenu() || e.getNumberOfClicks() > 1)
                 player.clearManualGain (player.getActiveSlot());   // back to auto / LUFS MATCH
@@ -247,56 +257,65 @@ private:
     {
         auto row = area.toFloat();
 
-        caretArea = row.removeFromLeft (row.getHeight()).toNearestInt();
-        materials::drawButton (g, caretArea.toFloat(), palette, open, false, false, radius::control);
+        revealArea = blindArea = lufsMatchArea = {};
 
-        // Drawer chevron: down when collapsed (tap to open), up when expanded
-        // (tap to collapse). Two glyphs from the set rather than one rotated -
-        // the rounded caps land the right way up in both.
-        icons::draw (g, open ? icons::Icon::chevronUp : icons::Icon::chevronDown,
-                     caretArea.toFloat(), palette.slate300, 0.55f);
+        if (open)
+        {
+            blindArea = row.removeFromRight (70.0f).toNearestInt();
+            materials::drawButton (g, blindArea.toFloat(), palette, player.isBlindEnabled(), false, false, radius::control);
+            materials::drawEngravedText (g, "BLIND", blindArea.toFloat(), fonts::controlLabel (10.0f),
+                                         player.isBlindEnabled() ? palette.graphite900 : palette.slate300,
+                                         juce::Justification::centred);
 
-        row.removeFromLeft (8.0f);
+            if (player.isBlindEnabled() && ! player.isRevealed (player.getActiveSlot()))
+            {
+                row.removeFromRight (6.0f);
+                revealArea = row.removeFromRight (76.0f).toNearestInt();
+                materials::drawButton (g, revealArea.toFloat(), palette, false, false, false, radius::control);
+                materials::drawEngravedText (g, "REVEAL", revealArea.toFloat(), fonts::controlLabel (10.0f),
+                                             palette.copper, juce::Justification::centred);
+            }
 
-        auto labelArea = row.removeFromLeft (110.0f);
+            row.removeFromRight (6.0f);
+            lufsMatchArea = row.removeFromRight (100.0f).toNearestInt();
+
+            const auto lufsStatus = player.getLufsMatchStatus (player.getActiveSlot());
+            const auto measuring = lufsStatus == ReferencePlayer::LufsMatchStatus::measuring;
+            const auto applied = lufsStatus == ReferencePlayer::LufsMatchStatus::applied;
+
+            // Idle/available: plain button. Measuring: lit, pulsing via the
+            // timer-driven repaint already running for slot metadata.
+            // Applied: lit, steady.
+            materials::drawButton (g, lufsMatchArea.toFloat(), palette, applied || (measuring && blink), false, false, radius::control);
+            materials::drawEngravedText (g, measuring ? "MEASURING…" : "LUFS MATCH", lufsMatchArea.toFloat(), fonts::controlLabel (10.0f),
+                                         (applied || (measuring && blink)) ? palette.graphite900 : palette.slate300,
+                                         juce::Justification::centred);
+
+            row.removeFromRight (14.0f);
+        }
+
+        // 94 was narrower than "REFERENCE" actually sets at this weight/tracking,
+        // clipping it to "REFEREN" - measured instead of guessed at a new fixed
+        // width, the same way PluginEditor sizes the "open" wordmark.
+        const auto labelWidth = juce::GlyphArrangement::getStringWidth (fonts::sectionHeader (11.0f), "REFERENCE") + 4.0f;
+        auto labelArea = row.removeFromLeft (labelWidth);
         materials::drawEngravedText (g, "REFERENCE", labelArea, fonts::sectionHeader (11.0f),
                                      palette.slate300, juce::Justification::centredLeft);
-
-        revealArea = {};
 
         if (! open)
             return;
 
-        blindArea = row.removeFromRight (70.0f).toNearestInt();
-        materials::drawButton (g, blindArea.toFloat(), palette, player.isBlindEnabled(), false, false, radius::control);
-        materials::drawEngravedText (g, "BLIND", blindArea.toFloat(), fonts::controlLabel (10.0f),
-                                     player.isBlindEnabled() ? palette.graphite900 : palette.slate300,
-                                     juce::Justification::centred);
+        row.removeFromLeft (10.0f);
 
-        if (player.isBlindEnabled() && ! player.isRevealed (player.getActiveSlot()))
-        {
-            row.removeFromRight (6.0f);
-            revealArea = row.removeFromRight (76.0f).toNearestInt();
-            materials::drawButton (g, revealArea.toFloat(), palette, false, false, false, radius::control);
-            materials::drawEngravedText (g, "REVEAL", revealArea.toFloat(), fonts::controlLabel (10.0f),
-                                         palette.copper, juce::Justification::centred);
-        }
+        int loadedCount = 0;
 
-        row.removeFromRight (6.0f);
-        lufsMatchArea = row.removeFromRight (100.0f).toNearestInt();
+        for (int i = 0; i < visiblePerPage; ++i)
+            if (player.getSlotStatus (pageStart + i).loaded)
+                ++loadedCount;
 
-        const auto lufsStatus = player.getLufsMatchStatus (player.getActiveSlot());
-        const auto measuring = lufsStatus == ReferencePlayer::LufsMatchStatus::measuring;
-        const auto applied = lufsStatus == ReferencePlayer::LufsMatchStatus::applied;
-
-        // Idle/available: plain button. Measuring: lit, pulsing via the timer-
-        // driven repaint already running for slot metadata. Applied: lit,
-        // steady - same visual language as any other engaged control, since
-        // the calibrated gain now behaves exactly like a manual one.
-        materials::drawButton (g, lufsMatchArea.toFloat(), palette, applied || (measuring && blink), false, false, radius::control);
-        materials::drawEngravedText (g, measuring ? "MEASURING…" : "LUFS MATCH", lufsMatchArea.toFloat(), fonts::controlLabel (10.0f),
-                                     (applied || (measuring && blink)) ? palette.graphite900 : palette.slate300,
-                                     juce::Justification::centred);
+        materials::drawEngravedText (g, juce::String (loadedCount) + " of " + juce::String (visiblePerPage) + " slots used",
+                                     row, fonts::controlLabel (9.0f), palette.slate300,
+                                     juce::Justification::centredLeft);
     }
 
     void paintSlotButton (juce::Graphics& g, juce::Rectangle<int> areaInt, int slotIndex)
@@ -305,24 +324,51 @@ private:
         const auto status = player.getSlotStatus (slotIndex);
         const auto isActive = slotIndex == player.getActiveSlot();
 
-        materials::drawButton (g, area, palette, isActive, false, false, radius::control);
+        // All four slots share the same chrome regardless of active state -
+        // passing isActive here as "engaged" used to fill the active slot
+        // solid copper, which read as a different (and wider-looking, from
+        // the glow) card than its neighbours. Active is marked by the
+        // outline below instead, same weight as the other three.
+        materials::drawButton (g, area, palette, false, false, false, radius::control);
 
-        auto text = area.reduced (8.0f, 4.0f);
+        auto content = area.reduced (8.0f, 5.0f);
+        auto topLine = content.removeFromTop (content.getHeight() * 0.5f);
 
-        const auto nameColour = isActive ? palette.graphite900 : (status.loaded ? palette.slate100 : palette.slate300);
-        const auto name = status.loading ? "LOADING..." : (status.loaded ? status.name : "+ SLOT " + juce::String (slotIndex + 1));
-
-        materials::drawEngravedText (g, name, text.removeFromTop (text.getHeight() * 0.55f),
-                                     fonts::body (11.0f), nameColour,
-                                     juce::Justification::centredLeft);
+        removeButtonAreas[(size_t) (slotIndex - pageStart)] = {};
 
         if (status.loaded)
         {
-            const auto meta = juce::String (status.lengthSeconds, 1) + "s   " + juce::String (status.gainDb, 1) + " dB";
-            materials::drawEngravedText (g, meta, text, fonts::readout (9.0f),
-                                         isActive ? palette.graphite900.withAlpha (0.75f) : palette.slate300,
-                                         juce::Justification::centredLeft);
+            auto removeArea = topLine.removeFromRight (16.0f);
+            removeButtonAreas[(size_t) (slotIndex - pageStart)] = removeArea.toNearestInt();
+            materials::drawEngravedText (g, "x", removeArea, fonts::controlLabel (12.0f),
+                                         isActive ? palette.copper : palette.slate300,
+                                         juce::Justification::centred);
+
+            const auto lufsText = "LUFS " + juce::String (status.gainDb, 1);
+            const auto lufsWidth = juce::GlyphArrangement::getStringWidth (fonts::readout (9.0f), lufsText) + 6.0f;
+            materials::drawEngravedText (g, lufsText, topLine.removeFromRight (lufsWidth), fonts::readout (9.0f),
+                                         palette.slate300,
+                                         juce::Justification::centredRight);
         }
+
+        const auto slotLabel = "SLOT " + juce::String (slotIndex + 1);
+        materials::drawEngravedText (g, slotLabel, topLine, fonts::controlLabel (9.0f),
+                                     isActive ? palette.copper : palette.slate300,
+                                     juce::Justification::centredLeft);
+
+        if (isActive)
+        {
+            const auto suffixWidth = juce::GlyphArrangement::getStringWidth (fonts::controlLabel (9.0f), slotLabel) + 4.0f;
+            materials::drawEngravedText (g, juce::String (juce::CharPointer_UTF8 ("\xe2\x80\xa2 ACTIVE")),
+                                         topLine.withTrimmedLeft (suffixWidth), fonts::controlLabel (9.0f),
+                                         palette.copper, juce::Justification::centredLeft);
+        }
+
+        const auto textColour = status.loaded ? (isActive ? palette.copper : palette.slate100) : palette.slate300;
+        const auto name = status.loading ? "LOADING..." : (status.loaded ? status.name : (isActive ? "+ Add reference" : "DROP FILE"));
+
+        materials::drawEngravedText (g, name, content, fonts::body (11.0f), textColour,
+                                     juce::Justification::centredLeft);
 
         if (isActive)
         {
@@ -336,22 +382,30 @@ private:
         const auto activeSlot = player.getActiveSlot();
         const auto status = player.getSlotStatus (activeSlot);
 
-        auto row = area.toFloat();
-        materials::drawEngravedText (g, "GAIN", row.removeFromLeft (60.0f), fonts::controlLabel (10.0f),
-                                     palette.slate300, juce::Justification::centredLeft);
+        materials::drawEngravedText (g, "GAIN", area.toFloat().withWidth (50.0f),
+                                     fonts::controlLabel (10.0f), palette.slate300, juce::Justification::centredLeft);
 
-        const auto lufsStatus = player.getLufsMatchStatus (activeSlot);
-        const auto source = lufsStatus == ReferencePlayer::LufsMatchStatus::measuring ? "MEASURING"
-                           : lufsStatus == ReferencePlayer::LufsMatchStatus::applied   ? "LUFS MATCH"
-                           : player.hasManualGain (activeSlot)                         ? "MANUAL"
-                                                                                        : "AUTO";
-        materials::drawEngravedText (g, source, row, fonts::controlLabel (9.0f),
-                                     palette.slate300, juce::Justification::centredLeft);
+        const auto isAuto = ! player.hasManualGain (activeSlot);
+        materials::drawButton (g, autoButtonArea.toFloat(), palette, isAuto, false, false, radius::control);
+        materials::drawEngravedText (g, "AUTO", autoButtonArea.toFloat(), fonts::controlLabel (9.0f),
+                                     isAuto ? palette.graphite900 : palette.slate300, juce::Justification::centred);
 
-        auto valueArea = gainValueArea.toFloat();
-        materials::drawWell (g, valueArea, palette, radius::control);
-        materials::drawIlluminatedText (g, status.loaded ? juce::String (status.gainDb, 1) + " dB" : "--.-",
-                                        valueArea.reduced (6.0f, 0.0f), fonts::readout (11.0f),
+        auto fill = gainFillArea.toFloat();
+        materials::drawWell (g, fill, palette, radius::control);
+
+        if (status.loaded)
+        {
+            const auto fraction = juce::jmap (status.gainDb, ReferencePlayer::manualGainMinDb, ReferencePlayer::manualGainMaxDb, 0.0f, 1.0f);
+            auto bar = fill.reduced (2.0f);
+            bar.setWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, fraction));
+
+            g.setColour (palette.copper.withAlpha (0.5f));
+            g.fillRoundedRectangle (bar, radius::control * 0.5f);
+        }
+
+        materials::drawIlluminatedText (g, status.loaded ? juce::String (status.gainDb, 1) + " dB"
+                                                          : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")),
+                                        gainValueArea.toFloat(), fonts::readout (11.0f),
                                         palette.copper, juce::Justification::centred);
     }
 
@@ -366,9 +420,10 @@ private:
     int pageStart = 0;
     bool blink = false;   // 15 Hz timer-driven pulse for the LUFS MATCH measuring state
 
-    juce::Rectangle<int> headerRow, gainRow, gainValueArea;
-    juce::Rectangle<int> caretArea, lufsMatchArea, blindArea, revealArea, pageButtonArea, addButtonArea;
+    juce::Rectangle<int> headerRow, gainRow, gainValueArea, gainFillArea, autoButtonArea;
+    juce::Rectangle<int> lufsMatchArea, blindArea, revealArea, pageButtonArea, addButtonArea;
     std::array<juce::Rectangle<int>, visiblePerPage> slotAreas;
+    std::array<juce::Rectangle<int>, visiblePerPage> removeButtonAreas;
 
     bool gainDragging = false;
     float gainDragStartDb = 0.0f;

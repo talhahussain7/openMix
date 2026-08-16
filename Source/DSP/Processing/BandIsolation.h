@@ -297,9 +297,22 @@ private:
         return new juce::dsp::FIR::Coefficients<float> (h.data(), (size_t) numTaps);
     }
 
+    /** Mirrors designFir's edge-band degeneration: `loHz == 0` is a lowpass
+        (the sub band), a `hiHz` at the clamped Nyquist margin is a highpass
+        (the 10k+ band). Without this, both edge bands built as bandpasses
+        around sqrt(loHz*hiHz) roll off exactly the sub-bass/air content
+        they're supposed to isolate. */
     static juce::dsp::IIR::Coefficients<float>::Ptr designIir (double rate, float loHz, float hiHz)
     {
-        const auto centreHz = juce::jmax (1.0f, std::sqrt (juce::jmax (1.0f, loHz) * hiHz));
+        const auto nyquist = (float) (rate * 0.5);
+
+        if (loHz <= 0.0f)
+            return juce::dsp::IIR::Coefficients<float>::makeLowPass ((float) rate, juce::jmax (1.0f, hiHz));
+
+        if (hiHz >= nyquist - 1.0f)
+            return juce::dsp::IIR::Coefficients<float>::makeHighPass ((float) rate, juce::jmin (nyquist - 1.0f, loHz));
+
+        const auto centreHz = std::sqrt (loHz * hiHz);
         const auto bandwidthHz = juce::jmax (1.0f, hiHz - loHz);
         const auto q = juce::jmax (0.1f, centreHz / bandwidthHz);
         return juce::dsp::IIR::Coefficients<float>::makeBandPass ((float) rate, centreHz, q);

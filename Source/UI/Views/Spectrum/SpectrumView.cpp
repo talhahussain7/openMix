@@ -29,26 +29,6 @@ namespace
         return juce::String (slope, juce::exactlyEqual (slope, std::floor (slope)) ? 0 : 1);
     }
 
-    /** Plain language for a frequency, so the advice reads like something a
-        person would say rather than a number with a unit (design §8). */
-    const char* bandName (float hz)
-    {
-        if (hz <   60.0f) return "the sub";
-        if (hz <  120.0f) return "the bass";
-        if (hz <  350.0f) return "the low mids";
-        if (hz < 1500.0f) return "the mids";
-        if (hz < 4000.0f) return "the upper mids";
-        if (hz < 10000.0f) return "the presence range";
-        return "the air";
-    }
-
-    /** Below this the mix and the reference are agreeing, and saying anything
-        else would be inventing a problem. */
-    constexpr float adviceThresholdDb = 1.5f;
-
-    /** The advice is taken from a smoothed delta, not the raw one: a single
-        display point sitting 4 dB proud is an FFT artefact, not a mix note. */
-    constexpr int adviceSmoothingPoints = 6;
 }
 
 /** Perform/undo swap the target-line dB level, the same shape as
@@ -86,8 +66,8 @@ private:
     GuideZone before, after;
 };
 
-SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn)
-    : undoManager (undoManagerIn), guideStore (guideStoreIn), palette (p)
+SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, GuideStore& guideStoreIn, BandIsolation& bandIsolationIn)
+    : undoManager (undoManagerIn), guideStore (guideStoreIn), bandIsolation (bandIsolationIn), palette (p)
 {
     curveDb.fill (SpectrumEngine::floorDb);
     referenceCurveDb.fill (SpectrumEngine::floorDb);
@@ -111,7 +91,6 @@ SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, 
             // curve already on screen rather than waiting for new audio
             // (spec §3).
             rebuildPaths();
-            rebuildDeltaPaths();
             repaint();
         };
 
@@ -153,18 +132,6 @@ SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, 
         refreshMixCurve();
     };
 
-    deltaButton.setTooltip ("Show the mix-minus-reference difference curve");
-    deltaButton.setClickingTogglesState (true);
-    deltaButton.setToggleState (deltaEnabled, juce::dontSendNotification);
-    deltaButton.onClick = [this]
-    {
-        deltaEnabled = deltaButton.getToggleState();
-        layOutWells();
-        rebuildPaths();
-        rebuildDeltaPaths();
-        repaint();
-    };
-
     // Capture takes what is on screen now. With no reference curve there is
     // nothing to take, so the button says so by being unavailable rather than
     // by capturing silence.
@@ -179,8 +146,38 @@ SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, 
     addAndMakeVisible (avgButton);
     addAndMakeVisible (instButton);
     addAndMakeVisible (freezeButton);
-    addAndMakeVisible (deltaButton);
     addAndMakeVisible (captureButton);
+
+    // Promoted by default: SpectrumView is the main scope at startup. Set
+    // directly rather than via setPromoted() so this doesn't fire the
+    // GL-attach side effect below before the callbacks are even registered -
+    // GL attachment is deferred to parentHierarchyChanged() regardless.
+    promotable.setPromoted (true);
+    promotable.attachTo (*this);
+
+    promotable.onBypassedChanged = [this] { repaint(); };
+
+    promotable.onPromotedChanged = [this]
+    {
+        // A GL-attached component composites on its own hardware layer above
+        // every plain-painted sibling regardless of z-order (JUCE/OS quirk) -
+        // that is what let this preview paint over the reference drawer while
+        // demoted. Falling back to software painting while demoted fixes the
+        // z-order and costs nothing worth noticing at mini-panel size.
+        if (glContextAttached && ! promotable.isPromoted())
+        {
+            openGLContext.detach();
+            glContextAttached = false;
+        }
+        else if (! glContextAttached && promotable.isPromoted() && isShowing())
+        {
+            openGLContext.attachTo (*this);
+            glContextAttached = true;
+        }
+
+        resized();
+        repaint();
+    };
 
     //== Placement guides (ticket "Placement guides") ======================
     guidesButton.setClickingTogglesState (true);
@@ -230,13 +227,29 @@ SpectrumView::SpectrumView (const Palette& p, juce::UndoManager& undoManagerIn, 
     addAndMakeVisible (prevElementButton);
     addAndMakeVisible (nextElementButton);
     addAndMakeVisible (saveGuideSetButton);
-
-    openGLContext.attachTo (*this);
 }
 
 SpectrumView::~SpectrumView()
 {
-    openGLContext.detach();
+    if (glContextAttached)
+        openGLContext.detach();
+}
+
+/** GL context creation/attachment can block on window-server/GPU-driver
+    setup (a well-documented JUCE gotcha), so it must not run synchronously
+    while this component is being constructed as a child of the editor -
+    many hosts (Logic's out-of-process AU extension, sandboxed AAX hosts,
+    etc.) construct the editor on a thread they are themselves synchronously
+    waiting on, and a stall here reads as the plugin hanging as soon as it's
+    applied. Deferred until the component is actually showing in a real
+    top-level window, and attached only once. */
+void SpectrumView::parentHierarchyChanged()
+{
+    if (! glContextAttached && isShowing())
+    {
+        glContextAttached = true;
+        openGLContext.attachTo (*this);
+    }
 }
 
 //==============================================================================
@@ -265,8 +278,6 @@ void SpectrumView::setSnapshot (const AnalysisEngine::Snapshot& snapshot)
     captureButton.setEnabled (hasReferenceCurve());
 
     rebuildPaths();
-    rebuildDeltaPaths();
-    updateAdvice();
     repaint();
 }
 
@@ -281,8 +292,6 @@ void SpectrumView::refreshMixCurve()
     curveDb = frozen ? frozenCurveDb : incomingMixDb;
 
     rebuildPaths();
-    rebuildDeltaPaths();
-    updateAdvice();
     repaint();
 }
 
@@ -297,8 +306,6 @@ void SpectrumView::setLinkEnabled (bool shouldLink)
     captureButton.setEnabled (hasReferenceCurve());
 
     rebuildPaths();
-    rebuildDeltaPaths();
-    updateAdvice();
     repaint();
 }
 
@@ -348,7 +355,6 @@ void SpectrumView::setSignalActive (bool isActive)
 
     signalActive = isActive;
     rebuildPaths();
-    rebuildDeltaPaths();
     repaint();
 }
 
@@ -449,12 +455,6 @@ bool SpectrumView::isOverTargetHandle (juce::Point<float> p) const noexcept
     return targetHandleArea.expanded (2.0f).contains (p);
 }
 
-float SpectrumView::yForDelta (float db) const noexcept
-{
-    const auto proportion = juce::jlimit (0.0f, 1.0f, 0.5f - db / (2.0f * deltaRangeDb));
-    return (float) deltaPlotArea.getY() + proportion * (float) deltaPlotArea.getHeight();
-}
-
 /** A guide zone's rectangle in plot coordinates: x from its frequency range,
     y from its level range - the same xForFrequency()/yForDecibels() mapping
     the curve itself is drawn with, so a zone always sits under the level it
@@ -528,92 +528,6 @@ void SpectrumView::rebuildPaths()
         buildCurve (target.db, targetStroke, nullptr);
 }
 
-void SpectrumView::rebuildDeltaPaths()
-{
-    const juce::ScopedLock sl (stateLock);
-
-    deltaStroke.clear();
-    deltaFill.clear();
-
-    if (! deltaEnabled || ! hasReferenceCurve() || deltaPlotArea.isEmpty())
-        return;
-
-    const auto zeroY = yForDelta (0.0f);
-
-    deltaStroke.preallocateSpace (SpectrumEngine::numPoints * 3);
-
-    for (int i = 0; i < SpectrumEngine::numPoints; ++i)
-    {
-        const auto x = xForFrequency (SpectrumEngine::pointFrequency (i));
-        const auto y = yForDelta (displayDbAt (curveDb, i) - displayDbAt (referenceCurveDb, i));
-
-        if (i == 0)
-            deltaStroke.startNewSubPath (x, y);
-        else
-            deltaStroke.lineTo (x, y);
-    }
-
-    // The band is filled back to the zero line, not to the floor: the quantity
-    // being shown is a difference, and its sign is the whole point.
-    deltaFill = deltaStroke;
-    deltaFill.lineTo ((float) deltaPlotArea.getRight(), zeroY);
-    deltaFill.lineTo ((float) deltaPlotArea.getX(),     zeroY);
-    deltaFill.closeSubPath();
-}
-
-void SpectrumView::updateAdvice()
-{
-    if (! hasReferenceCurve())
-    {
-        deltaAdvice = {};
-        return;
-    }
-
-    auto worstHighIndex = 0, worstLowIndex = 0;
-    auto worstHigh = 0.0f, worstLow = 0.0f;
-
-    for (int i = 0; i < SpectrumEngine::numPoints; ++i)
-    {
-        const auto lo = juce::jmax (0, i - adviceSmoothingPoints);
-        const auto hi = juce::jmin (SpectrumEngine::numPoints - 1, i + adviceSmoothingPoints);
-
-        auto sum = 0.0f;
-        for (int j = lo; j <= hi; ++j)
-            sum += displayDbAt (curveDb, j) - displayDbAt (referenceCurveDb, j);
-
-        const auto smoothed = sum / (float) (hi - lo + 1);
-
-        if (smoothed > worstHigh) { worstHigh = smoothed; worstHighIndex = i; }
-        if (smoothed < worstLow)  { worstLow  = smoothed; worstLowIndex  = i; }
-    }
-
-    if (worstHigh < adviceThresholdDb && -worstLow < adviceThresholdDb)
-    {
-        deltaAdvice = "Tracking the reference closely.";
-        return;
-    }
-
-    const auto phrase = [] (float amount, int index, const char* direction)
-    {
-        const auto hz = SpectrumEngine::pointFrequency (index);
-        const auto frequency = hz >= 1000.0f ? juce::String (hz / 1000.0f, 1) + " kHz"
-                                             : juce::String (juce::roundToInt (hz)) + " Hz";
-
-        return juce::String (bandName (hz)) + " " + juce::String (std::abs (amount), 1)
-                   + " dB " + direction + " around " + frequency;
-    };
-
-    juce::StringArray parts;
-
-    if (worstHigh >= adviceThresholdDb)
-        parts.add (phrase (worstHigh, worstHighIndex, "above"));
-
-    if (-worstLow >= adviceThresholdDb)
-        parts.add (phrase (worstLow, worstLowIndex, "below"));
-
-    deltaAdvice = "Your mix sits " + parts.joinIntoString (", and ") + ".";
-}
-
 //==============================================================================
 void SpectrumView::paintToolbar (juce::Graphics& g)
 {
@@ -630,7 +544,14 @@ void SpectrumView::paintToolbar (juce::Graphics& g)
         return;
     }
 
-    materials::drawEngravedText (g, "SLOPE", row.removeFromLeft (tightToolbar ? 42.0f : 46.0f),
+    if (! promotable.isPromoted())
+        return;
+
+    materials::drawEngravedText (g, "SPECTRUM", row.removeFromLeft (tightToolbar ? 70.0f : 84.0f),
+                                 fonts::sectionHeader (10.0f), activePalette.slate300,
+                                 juce::Justification::centredLeft);
+
+    materials::drawEngravedText (g, "SLOPE", slopeLabelArea.toFloat(),
                                  fonts::controlLabel (9.0f), activePalette.slate300,
                                  juce::Justification::centredLeft);
 
@@ -639,15 +560,6 @@ void SpectrumView::paintToolbar (juce::Graphics& g)
                                     .withWidth (tightToolbar ? 34.0f : 44.0f),
                                  fonts::readout (9.0f), activePalette.slate300,
                                  juce::Justification::centredLeft);
-
-    // The sign-off is the first thing to go: it labels the panel a second
-    // time, and in the tight tier its 160 px is what the controls need.
-    if (! tightToolbar)
-        materials::drawEngravedText (g, "ANALYZE " + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7"))
-                                            + " SPECTRUM",
-                                     row.removeFromRight (160.0f),
-                                     fonts::sectionHeader (10.0f), activePalette.slate300,
-                                     juce::Justification::centredRight);
 }
 
 void SpectrumView::paintLegend (juce::Graphics& g)
@@ -680,9 +592,19 @@ void SpectrumView::paintLegend (juce::Graphics& g)
         entry (activePalette.dataTertiary, "TARGET");
 }
 
+/** Point-in-time mix-vs-reference comparison (replaces the old always-on
+    delta strip, per the ticket: the strip's own space was mostly wasted
+    reading "LINK a reference..." whenever nothing was linked, and its
+    fixed ±6 dB gutter clipped anything bigger). Hovering the well now shows
+    frequency, each curve's level at that exact x, and their difference,
+    with a dot dropped on each curve so the numbers have somewhere to point. */
 void SpectrumView::paintCursorReadout (juce::Graphics& g)
 {
-    if (! cursorActive || ! plotArea.contains (cursorPosition.toInt()))
+    // Demoted to a mini slot, hovering is a plain "this is clickable" cue
+    // (see the pointing-hand cursor in mouseMove()), not an invitation to
+    // inspect data in a box too small to hold it - the readout is a main-
+    // scope-only feature.
+    if (! promotable.isPromoted() || ! promotable.isHovering() || ! plotArea.contains (cursorPosition.toInt()))
         return;
 
     const auto hz = frequencyForX (cursorPosition.x);
@@ -696,22 +618,55 @@ void SpectrumView::paintCursorReadout (juce::Graphics& g)
     const auto index = juce::jlimit (0, SpectrumEngine::numPoints - 1,
                                      juce::roundToInt (proportion * (float) (SpectrumEngine::numPoints - 1)));
 
-    juce::StringArray lines;
-    lines.add (frequencyText);
-    lines.add ("MIX " + juce::String (displayDbAt (curveDb, index), 1) + " dB");
+    const auto x = xForFrequency (SpectrumEngine::pointFrequency (index));
+    const auto mixDb = displayDbAt (curveDb, index);
+    const auto mixY = yForDecibels (mixDb);
+    const auto showsReference = hasReferenceCurve();
+    const auto refDb = showsReference ? displayDbAt (referenceCurveDb, index) : 0.0f;
 
-    if (hasReferenceCurve())
-        lines.add ("REF " + juce::String (displayDbAt (referenceCurveDb, index), 1) + " dB");
+    juce::StringArray lines;
+    juce::Array<juce::Colour> colours;
+
+    lines.add (frequencyText);                                      colours.add (activePalette.slate100);
+    lines.add ("MIX " + juce::String (mixDb, 1) + " dB");            colours.add (activePalette.dataPrimary);
+
+    if (showsReference)
+    {
+        lines.add ("REF " + juce::String (refDb, 1) + " dB");
+        colours.add (activePalette.dataReference);
+
+        // Sign always shown, same convention as the old delta strip's own
+        // readout - "+2.3" and "-2.3" read at a glance, "2.3" does not say
+        // which way.
+        const auto diff = mixDb - refDb;
+        lines.add (juce::String (juce::CharPointer_UTF8 ("\xce\x94")) + " "
+                       + (diff >= 0.0f ? "+" : "") + juce::String (diff, 1) + " dB");
+        colours.add (activePalette.ember);
+    }
 
     const auto font = fonts::readout (10.0f);
     const auto lineHeight = 14.0f;
-    const auto width = 90.0f;
+    const auto width = 96.0f;
     const auto height = (float) lines.size() * lineHeight + 8.0f;
 
     // Crosshair, then the readout box offset to the right of the pointer so
     // it never sits under the thing being pointed at.
     g.setColour (activePalette.slate300.withAlpha (0.3f));
     g.drawLine (cursorPosition.x, (float) plotArea.getY(), cursorPosition.x, (float) plotArea.getBottom(), 1.0f);
+
+    // A dot on each curve at this exact x, so the numbers in the box read as
+    // pointing at something rather than floating free of the plot.
+    constexpr float dotRadius = 3.0f;
+
+    g.setColour (activePalette.dataPrimary);
+    g.fillEllipse (x - dotRadius, mixY - dotRadius, dotRadius * 2.0f, dotRadius * 2.0f);
+
+    if (showsReference)
+    {
+        const auto refY = yForDecibels (refDb);
+        g.setColour (activePalette.dataReference);
+        g.fillEllipse (x - dotRadius, refY - dotRadius, dotRadius * 2.0f, dotRadius * 2.0f);
+    }
 
     auto box = juce::Rectangle<float> (cursorPosition.x + 10.0f, cursorPosition.y - height * 0.5f, width, height);
     box = box.constrainedWithin (plotArea.toFloat());
@@ -725,9 +680,8 @@ void SpectrumView::paintCursorReadout (juce::Graphics& g)
 
     for (int i = 0; i < lines.size(); ++i)
     {
-        const auto colour = i == 1 ? activePalette.dataPrimary : i == 2 ? activePalette.dataReference : activePalette.slate100;
-        g.setColour (colour);
-        g.setFont (font);
+        g.setColour (colours[i]);
+        g.setFont (i == 0 ? font.boldened() : font);
         g.drawText (lines[i], textArea.removeFromTop (lineHeight), juce::Justification::centredLeft, false);
     }
 }
@@ -767,12 +721,60 @@ void SpectrumView::paintGuideZones (juce::Graphics& g)
         g.drawText (names[(size_t) i],
                     juce::Rectangle<float> (area.getX() + 2.0f, area.getY() + 2.0f, 80.0f, 11.0f),
                     juce::Justification::topLeft, false);
+
+        // While this zone is being dragged, a pill above it gives the exact
+        // frequency and dB span - the box alone only shows the rough shape of
+        // the move. Same "X - Y (middot) A to B dB" convention and dark
+        // floating-box style as the cursor readout in paintCursorReadout().
+        if (on && draggingZone)
+        {
+            const auto zone = guideStore.getSelectedZone();
+            const auto formatHz = [] (float hz)
+            {
+                return hz >= 1000.0f ? juce::String (hz / 1000.0f, 2) + "k" : juce::String (hz, 1);
+            };
+
+            const auto text = formatHz (zone.loHz) + " "
+                             + juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x93")) + " "
+                             + formatHz (zone.hiHz) + " "
+                             + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7")) + " "
+                             + juce::String (juce::roundToInt (zone.loDb)) + " to "
+                             + juce::String (juce::roundToInt (zone.hiDb)) + " dB";
+
+            const auto font = fonts::readout (10.0f);
+            const auto pillWidth = juce::jmax (80.0f, juce::GlyphArrangement::getStringWidth (font, text) + 16.0f);
+            const auto pill = juce::Rectangle<float> (pillWidth, 18.0f)
+                                   .withCentre ({ area.getCentreX(), area.getY() - 14.0f })
+                                   .constrainedWithin (plotArea.toFloat());
+
+            g.setColour (juce::Colour::fromFloatRGBA (0.04f, 0.05f, 0.06f, 0.88f));
+            g.fillRoundedRectangle (pill, 3.0f);
+            g.setColour (activePalette.grid);
+            g.drawRoundedRectangle (pill.reduced (0.5f), 3.0f, 1.0f);
+
+            g.setColour (activePalette.slate100);
+            g.setFont (font);
+            g.drawText (text, pill, juce::Justification::centred, false);
+        }
     }
 }
 
 void SpectrumView::paintScopeWell (juce::Graphics& g)
 {
     materials::drawWell (g, wellArea.toFloat(), activePalette);
+
+    // Subtle radial vignette, layered on top of drawWell's linear fill and
+    // underneath the grid/curves - softly darkens the corners.
+    {
+        const auto bounds = wellArea.toFloat();
+        const auto centreX = bounds.getCentreX();
+        const auto centreY = bounds.getCentreY();
+        juce::ColourGradient vignette (activePalette.graphite900.withAlpha (0.0f), centreX, centreY,
+                                        activePalette.graphite900.withAlpha (0.3f),
+                                        bounds.getRight(), bounds.getBottom(), true);
+        g.setGradientFill (vignette);
+        g.fillRect (bounds);
+    }
 
     juce::Graphics::ScopedSaveState clipped (g);
     g.reduceClipRegion (wellArea.reduced (1));
@@ -828,7 +830,7 @@ void SpectrumView::paintScopeWell (juce::Graphics& g)
         g.fillPath (referenceFill);
 
         g.setColour (activePalette.dataReference);
-        g.strokePath (referenceStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved,
+        g.strokePath (referenceStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::mitered,
                                                              juce::PathStrokeType::rounded));
     }
 
@@ -847,8 +849,15 @@ void SpectrumView::paintScopeWell (juce::Graphics& g)
     g.fillPath (curveFill);
 
     g.setColour (activePalette.dataPrimary);
-    g.strokePath (curveStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved,
+    g.strokePath (curveStroke, juce::PathStrokeType (1.5f, juce::PathStrokeType::mitered,
                                                      juce::PathStrokeType::rounded));
+
+    // Band-focus spotlight (ticket "Band isolation" follow-up): while a band
+    // is soloed, everything outside its frequency span dims under a soft
+    // gradient, so the soloed band reads as a bright well against a muted
+    // backdrop - drawn over the curves, not under them, so they're still
+    // faintly visible through the dim rather than hidden by it.
+    paintBandFocusOverlay (g);
 
     // The draggable target line: one flat dB level, drawn over the curves so
     // the handle is always reachable regardless of what's under it.
@@ -875,80 +884,66 @@ void SpectrumView::paintScopeWell (juce::Graphics& g)
     paintCursorReadout (g);
 }
 
-void SpectrumView::paintDeltaWell (juce::Graphics& g)
+void SpectrumView::paintBandFocusOverlay (juce::Graphics& g)
 {
-    materials::drawWell (g, deltaWellArea.toFloat(), activePalette);
+    const auto solo = bandIsolation.getSoloedBand();
+    if (solo < 0)
+        return;
 
-    juce::Graphics::ScopedSaveState clipped (g);
-    g.reduceClipRegion (deltaWellArea.reduced (1));
+    const auto range = bandIsolation.getRange (solo);
+    const auto loX = xForFrequency (range.loHz);
+    const auto hiX = xForFrequency (range.hiHz);
 
-    const auto left  = (float) deltaPlotArea.getX();
-    const auto width = (float) deltaPlotArea.getWidth();
+    const auto top = (float) plotArea.getY();
+    const auto bottom = (float) plotArea.getBottom();
+    const auto left = (float) plotArea.getX();
+    const auto right = (float) plotArea.getRight();
 
-    // Zero line solid, ±3 dB dashed, the frequency grid carried through from
-    // the scope above so the two wells read as one x-axis.
-    for (const auto& line : frequencyGrid)
+    // Dim colour: the well's own deepest tone (materials::drawWell's own
+    // background), just raised in alpha - keeps the spotlight effect inside
+    // the existing dark palette rather than introducing a new colour.
+    const auto dim = activePalette.graphite900;
+    const auto transparent = dim.withAlpha (0.0f);
+    const auto full = dim.withAlpha (0.72f);
+
+    // Feather width: the soft transition zone at the well of the focused
+    // band, matching the reference image's blurred edge rather than a hard
+    // cutoff. Scaled off the plot width so it reads consistently across
+    // window sizes.
+    const auto feather = juce::jlimit (12.0f, 60.0f, (float) plotArea.getWidth() * 0.05f);
+
+    // Left dim: solid dim colour out to the feather zone, then a gradient
+    // fading to transparent as it approaches the soloed band's low edge.
+    if (loX > left)
     {
-        g.setColour (line.major ? activePalette.gridMajor : activePalette.grid);
-        g.fillRect (xForFrequency (line.hz), (float) deltaWellArea.getY(),
-                    1.0f, (float) deltaWellArea.getHeight());
+        const auto fadeStart = juce::jmax (left, loX - feather);
+
+        if (fadeStart > left)
+        {
+            g.setColour (full);
+            g.fillRect (juce::Rectangle<float> (left, top, fadeStart - left, bottom - top));
+        }
+
+        juce::ColourGradient gradient (full, fadeStart, top, transparent, loX, top, false);
+        g.setGradientFill (gradient);
+        g.fillRect (juce::Rectangle<float> (fadeStart, top, loX - fadeStart, bottom - top));
     }
 
-    for (const auto db : { -3.0f, 3.0f })
+    // Right dim: mirror of the left side.
+    if (hiX < right)
     {
-        juce::Path guide;
-        guide.startNewSubPath (left, yForDelta (db));
-        guide.lineTo (left + width, yForDelta (db));
+        const auto fadeEnd = juce::jmin (right, hiX + feather);
 
-        const float dashes[] { 3.0f, 4.0f };
-        juce::Path dashed;
-        juce::PathStrokeType (1.0f).createDashedStroke (dashed, guide, dashes, 2);
+        juce::ColourGradient gradient (transparent, hiX, top, full, fadeEnd, top, false);
+        g.setGradientFill (gradient);
+        g.fillRect (juce::Rectangle<float> (hiX, top, fadeEnd - hiX, bottom - top));
 
-        g.setColour (activePalette.grid);
-        g.fillPath (dashed);
+        if (fadeEnd < right)
+        {
+            g.setColour (full);
+            g.fillRect (juce::Rectangle<float> (fadeEnd, top, right - fadeEnd, bottom - top));
+        }
     }
-
-    g.setColour (activePalette.gridMajor);
-    g.fillRect (left, yForDelta (0.0f), width, 1.0f);
-
-    if (! deltaStroke.isEmpty())
-    {
-        g.setColour (activePalette.ember.withAlpha (0.22f));
-        g.fillPath (deltaFill);
-
-        g.setColour (activePalette.ember);
-        g.strokePath (deltaStroke, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved,
-                                                         juce::PathStrokeType::rounded));
-    }
-
-    auto header = deltaWellArea.toFloat().reduced (8.0f, 5.0f);
-    auto headerRow = header.removeFromTop (12.0f);
-
-    materials::drawEngravedText (g, juce::String (juce::CharPointer_UTF8 ("\xce\x94"))
-                                        + "  MIX " + juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92"))
-                                        + " REFERENCE",
-                                 headerRow.removeFromLeft (150.0f), fonts::sectionHeader (9.0f),
-                                 activePalette.slate300, juce::Justification::centredLeft);
-
-    g.setColour (activePalette.slate300);
-    g.setFont (fonts::readout (9.0f));
-    g.drawText ("+" + juce::String ((int) deltaRangeDb),
-                headerRow.removeFromRight (30.0f), juce::Justification::centredRight, false);
-    g.drawText (juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92")) + juce::String ((int) deltaRangeDb),
-                juce::Rectangle<float> ((float) deltaWellArea.getRight() - 38.0f,
-                                        (float) deltaWellArea.getBottom() - 17.0f, 30.0f, 12.0f),
-                juce::Justification::centredRight, false);
-
-    // With no reference there is no difference to state, so the strip says why
-    // it is empty rather than showing a flat line that looks like agreement.
-    const auto message = hasReferenceCurve()
-                             ? deltaAdvice
-                             : juce::String ("LINK a reference to see the difference.");
-
-    materials::drawIlluminatedText (g, message, headerRow, fonts::readout (10.0f),
-                                    hasReferenceCurve() ? activePalette.copper : activePalette.slate300,
-                                    juce::Justification::centred,
-                                    hasReferenceCurve() ? 1.0f : 0.0f);
 }
 
 void SpectrumView::paintPlacementBar (juce::Graphics& g)
@@ -985,17 +980,18 @@ void SpectrumView::paint (juce::Graphics& g)
     // Bypassed: desaturated and dimmed exactly as the mock's workspace filter
     // does (html bypassFilter, saturate(.12) brightness(.72)) - computed once
     // per paint rather than per draw call.
-    activePalette = bypassed ? palette.bypassedDim() : palette;
+    activePalette = promotable.isBypassed() ? palette.bypassedDim() : palette;
 
     materials::drawPanel (g, getLocalBounds().toFloat(), activePalette);
 
     paintToolbar (g);
     paintScopeWell (g);
-
-    if (deltaEnabled && ! deltaWellArea.isEmpty())
-        paintDeltaWell (g);
-
     paintPlacementBar (g);
+
+    // Demoted-to-mini click affordance: the pointing-hand cursor (see
+    // mouseMove()) plus this hover overlay, together - shown only while
+    // hovering so the mini slot isn't permanently dimmed.
+    promotable.paintAffordance (g, getLocalBounds(), activePalette.slate100);
 }
 
 //==============================================================================
@@ -1003,14 +999,27 @@ void SpectrumView::layOutWells()
 {
     auto content = getLocalBounds().reduced (12, 10);
 
-    toolbarArea = content.removeFromTop (26);
-    content.removeFromTop (8);
+    // paintToolbar() only draws something in this strip when narrow (the
+    // "SPECTRUM" caption) or when this is the promoted main scope (the full
+    // SLOPE/dB-oct/AVG-INST/CAPTURE row) - a demoted mini slot that isn't
+    // narrow (e.g. the default-size lower-row waveform/stereo slot, ~570 px
+    // wide) paints nothing there, so reserving the row just left a blank
+    // strip and starved the well of that height.
+    if (narrow || promotable.isPromoted())
+    {
+        toolbarArea = content.removeFromTop (26);
+        content.removeFromTop (8);
+    }
+    else
+    {
+        toolbarArea = {};
+    }
 
     // PLACEMENT needs room for the element stepper, genre combo and SAVE
     // GUIDE SET (~600 px) that a narrow/compact width cannot offer - the mock
     // drops this bar from its own compact panel entirely, so the space goes
     // back to the well instead of clipping the row's text.
-    if (narrow)
+    if (narrow || ! promotable.isPromoted())
     {
         placementBarArea = {};
     }
@@ -1020,27 +1029,9 @@ void SpectrumView::layOutWells()
         content.removeFromBottom (6);
     }
 
-    // The strip's header row needs ~200 px before the advice message even
-    // starts (Δ MIX-REF label + the ±6 dB readouts) - well past what a narrow
-    // width leaves it, and the mock's own compact panel has no delta strip at
-    // all. Dropped below the threshold rather than left to clip.
-    if (deltaEnabled && ! narrow)
-    {
-        // The mock gives the strip 74 of its 1000 px well column. Taking it as
-        // a proportion keeps that ratio at every window scale, with a floor so
-        // the advice line stays readable in a small window.
-        const auto deltaHeight = juce::jlimit (58, 110, juce::roundToInt ((float) content.getHeight() * 0.20f));
-
-        deltaWellArea = content.removeFromBottom (deltaHeight);
-        content.removeFromBottom (6);
-        deltaPlotArea = deltaWellArea.reduced (6, 18);
-    }
-    else
-    {
-        deltaWellArea = {};
-        deltaPlotArea = {};
-    }
-
+    // The mix-vs-reference comparison now lives in the hover readout
+    // (paintCursorReadout()), not a separate strip, so the well gets the
+    // strip's old share of the panel back rather than leaving it blank.
     wellArea = content;
 
     // The plot inset keeps the curve off the well's glass edge; the labels
@@ -1055,6 +1046,10 @@ void SpectrumView::layOutWells()
                                                handleWidth, handleHeight);
 
     refreshGuideZoneAreas();
+
+    // Expand button: inside the well's own frame, top-right, clear of the
+    // toolbar row above it and the target handle at the plot's right edge.
+    promotable.layOutButton (wellArea);
 }
 
 void SpectrumView::refreshGuideZoneAreas()
@@ -1065,13 +1060,15 @@ void SpectrumView::refreshGuideZoneAreas()
 
 void SpectrumView::layOutPlacementBar()
 {
-    prevElementButton.setVisible (! narrow);
-    nextElementButton.setVisible (! narrow);
-    genreCombo.setVisible (! narrow);
-    guidesButton.setVisible (! narrow);
-    saveGuideSetButton.setVisible (! narrow);
+    const auto showPlacementControls = ! narrow && promotable.isPromoted();
 
-    if (narrow)
+    prevElementButton.setVisible (showPlacementControls);
+    nextElementButton.setVisible (showPlacementControls);
+    genreCombo.setVisible (showPlacementControls);
+    guidesButton.setVisible (showPlacementControls);
+    saveGuideSetButton.setVisible (showPlacementControls);
+
+    if (! showPlacementControls)
         return;
 
     // Same tightening as the toolbar above it, and for the same reason: at the
@@ -1105,34 +1102,43 @@ void SpectrumView::resized()
     // Below this the toolbar's fixed-width controls (SLOPE selector, dB/oct
     // caption, AVG/INST, CAPTURE CURVE ~810 px end to end) and the PLACEMENT
     // bar's element/genre controls no longer fit - the mock's own compact
-    // breakpoint drops exactly this set and keeps only the section label,
-    // FREEZE and Δ (html "COMPACT VERTICAL VIEW" mini-spectrum panel). Rather
-    // than let them overflow and hard-clip against the component edge, they
-    // are hidden below the threshold instead of drawn illegibly.
+    // breakpoint drops exactly this set and keeps only the section label and
+    // FREEZE (html "COMPACT VERTICAL VIEW" mini-spectrum panel). Rather than
+    // let them overflow and hard-clip against the component edge, they are
+    // hidden below the threshold instead of drawn illegibly.
     narrow = getWidth() < narrowThresholdPx;
     tightToolbar = ! narrow && getWidth() < wideThresholdPx;
 
-    // The two glyph-only buttons lose their words in the tight tier; the
-    // tooltips already carry the meaning.
-    deltaButton.setButtonText (tightToolbar ? juce::String (juce::CharPointer_UTF8 ("\xce\x94"))
-                                            : juce::String (juce::CharPointer_UTF8 ("\xce\x94 MIX-REF")));
     captureButton.setButtonText (tightToolbar ? juce::String() : juce::String ("CAPTURE"));
 
     layOutWells();
 
     for (auto* button : { &slopeButtons[0], &slopeButtons[1], &slopeButtons[2], &slopeButtons[3], &slopeButtons[4],
                           &avgButton, &instButton, &captureButton })
-        button->setVisible (! narrow);
+        button->setVisible (! narrow && promotable.isPromoted());
 
     if (narrow)
     {
-        // Only FREEZE and Δ, right-aligned in what is left of the toolbar -
-        // the mock's compact panel keeps just these two beside "SPECTRUM".
-        auto buttons = toolbarArea.withTrimmedLeft (72);
-
-        freezeButton.setBounds (buttons.removeFromLeft (buttons.getHeight()).reduced (1, 2));
-        buttons.removeFromLeft (6);
-        deltaButton.setBounds (buttons.removeFromLeft (44).reduced (1, 2));
+        // Only FREEZE, right-aligned in what is left of the toolbar - the
+        // mock's compact panel keeps just this beside "SPECTRUM". The
+        // mix-vs-reference comparison the Δ button used to gate now lives in
+        // the hover readout, always on, so there is nothing left to toggle
+        // here.
+        //
+        // But only while this is still the promoted main view - a narrow
+        // *main* panel (user shrank the window) keeps FREEZE, while a
+        // demoted mini slot (narrow because it's small by design) drops it
+        // too, per the mock's compact mini-spectrum panel.
+        if (promotable.isPromoted())
+        {
+            freezeButton.setVisible (true);
+            auto buttons = toolbarArea.withTrimmedLeft (72);
+            freezeButton.setBounds (buttons.removeFromLeft (buttons.getHeight()).reduced (1, 2));
+        }
+        else
+        {
+            freezeButton.setVisible (false);
+        }
     }
     else
     {
@@ -1140,14 +1146,28 @@ void SpectrumView::resized()
         // header row uses: what slope you are reading at, how the curve is
         // averaged, and what you do with the curve once you have it.
         //
-        //   [ slope x5 ] dB/oct  [ AVG INST ] .. [ ❄ ] .. [ Δ MIX-REF ][ 📷 CAPTURE ]
+        //   [ slope x5 ] dB/oct  [ AVG INST ] .. [ ❄ ] .. [ 📷 CAPTURE ]
         //
         // FREEZE used to sit inside the AVG/INST gap at 8 px, which read as if
         // it were a third averaging mode rather than a hold.
         const auto groupGap = tightToolbar ? 8 : 14;
         constexpr int itemGap = 3;
 
-        auto buttons = toolbarArea.withTrimmedLeft (tightToolbar ? 42 : 46);
+        // Right-aligned as a group, so the SPECTRUM label at the far left
+        // (paintToolbar) has the row to itself instead of butting up against
+        // SLOPE.
+        const auto slopeLabelWidth = tightToolbar ? 42 : 46;
+        const auto slopeButtonsWidth = 5 * (tightToolbar ? 41 : 52) + 4 * itemGap;
+        const auto dbOctWidth = tightToolbar ? 38 : 52;
+        const auto avgInstWidth = 44 + itemGap + 44;
+        const auto freezeWidth = toolbarArea.getHeight();
+        const auto captureWidth = tightToolbar ? toolbarArea.getHeight() : 112;
+        const auto clusterWidth = slopeLabelWidth + slopeButtonsWidth + dbOctWidth + avgInstWidth
+                                 + groupGap + freezeWidth + groupGap + captureWidth;
+
+        auto cluster = toolbarArea.removeFromRight (clusterWidth);
+        slopeLabelArea = cluster.removeFromLeft (slopeLabelWidth);
+        auto buttons = cluster;
 
         for (auto& button : slopeButtons)
         {
@@ -1165,11 +1185,10 @@ void SpectrumView::resized()
 
         // Square: the snowflake replaced the word, so the 66 px box would
         // have been a small glyph floating in a wide button.
+        freezeButton.setVisible (promotable.isPromoted());
         freezeButton.setBounds (buttons.removeFromLeft (buttons.getHeight()).reduced (1, 2));
         buttons.removeFromLeft (groupGap);
 
-        deltaButton.setBounds (buttons.removeFromLeft (tightToolbar ? 30 : 96).reduced (1, 2));
-        buttons.removeFromLeft (itemGap);
         captureButton.setBounds (buttons.removeFromLeft (tightToolbar ? buttons.getHeight() : 112)
                                         .reduced (1, 2));   // camera glyph + "CAPTURE"
     }
@@ -1179,12 +1198,22 @@ void SpectrumView::resized()
     layOutPlacementBar();
 
     rebuildPaths();
-    rebuildDeltaPaths();
 }
 
 //==============================================================================
 void SpectrumView::mouseDown (const juce::MouseEvent& e)
 {
+    // Demoted to a mini slot, a click promotes this view instead of starting
+    // any of the drags below - early return before any of that logic so the
+    // two states never both fire.
+    if (! promotable.isPromoted())
+    {
+        if (promotable.onRequestPromote != nullptr)
+            promotable.onRequestPromote();
+
+        return;
+    }
+
     if (isOverTargetHandle (e.position))
     {
         draggingTargetLine = true;
@@ -1251,16 +1280,23 @@ void SpectrumView::mouseUp (const juce::MouseEvent&)
 
 void SpectrumView::mouseMove (const juce::MouseEvent& e)
 {
-    cursorActive = true;
+    promotable.setHovering (true);
     cursorPosition = e.position;
-    setMouseCursor (isOverTargetHandle (e.position) ? juce::MouseCursor::UpDownResizeCursor
-                                                    : juce::MouseCursor::NormalCursor);
+
+    // Demoted: a plain pointing hand says "clickable to promote" - no data
+    // readout, no target-handle drag to hint at, so no other cursor makes
+    // sense here. Main scope keeps its existing crosshair/drag affordances.
+    if (! promotable.isPromoted())
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    else
+        setMouseCursor (isOverTargetHandle (e.position) ? juce::MouseCursor::UpDownResizeCursor
+                                                        : juce::MouseCursor::NormalCursor);
     repaint (plotArea);
 }
 
 void SpectrumView::mouseExit (const juce::MouseEvent&)
 {
-    cursorActive = false;
+    promotable.setHovering (false);
     repaint (plotArea);
 }
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "AnalysisEngine.h"
+#include "IconPaths.h"
+#include "MiniSlotPromotable.h"
 #include "Theme.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -28,6 +30,12 @@ public:
     /** UI thread, once per timer tick. */
     void setSnapshot (const AnalysisEngine::Snapshot&);
 
+    /** LINK, owned by the footer button. The reference trace is only drawn
+        while both signals are being analysed, so this gates it - same
+        pattern as SpectrumView::setLinkEnabled(). */
+    void setLinkEnabled (bool);
+    bool isLinkEnabled() const noexcept { return linkEnabled; }
+
     /** The timebase control's current selection, so PluginEditor can seed it
         from (and keep it in sync with) the engine it drives. */
     void setTimeBase (WaveformEngine::TimeBase, juce::NotificationType = juce::sendNotificationSync);
@@ -41,20 +49,33 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseEnter (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
 
     /** BYPASS dims and desaturates the whole workspace, not just the
         spectrum (design: html bypassFilter). Every colour this view draws with
         comes from `palette`, so swapping that one copy for the dimmed variant
-        is the whole effect. */
-    void setBypassed (bool shouldBeBypassed)
-    {
-        if (bypassed == shouldBeBypassed)
-            return;
+        is the whole effect. Lifecycle (redundant-call guard, state) lives on
+        `promotable`; the constructor registers the dim-palette-swap-and-repaint
+        side effect as `promotable.onBypassedChanged`. */
+    void setBypassed (bool shouldBeBypassed) { promotable.setBypassed (shouldBeBypassed); }
 
-        bypassed = shouldBeBypassed;
-        palette = bypassed ? livePalette.bypassedDim() : livePalette;
-        repaint();
-    }
+    /** Whether this view is currently the promoted main scope, as opposed to
+        sitting demoted in a mini lower-row slot. Kept in sync by PluginEditor
+        whenever the promoted scope changes or the layout recomputes. */
+    void setPromoted (bool shouldBePromoted) { promotable.setPromoted (shouldBePromoted); }
+
+    /** Fires when the user clicks this view while it is demoted to a mini
+        slot - PluginEditor wires this to setMainScope() the same way the
+        SPECTR/WAVE/VECTOR toolbar buttons already do. Never fires while this
+        view is the main scope. Set directly: `waveformView.promotable.onRequestPromote = ...`. */
+    void setFullViewEngaged (bool shouldBeEngaged) { promotable.setFullViewEngaged (shouldBeEngaged); }
+
+    // Owns promoted/hover state, the expand button and its callbacks, and the
+    // hover-affordance paint routine - see CONTEXT.md, "Promoted / demoted".
+    MiniSlotPromotable promotable;
 
 private:
     /** Design §6: traces fade to nothing over 400 ms. */
@@ -68,12 +89,16 @@ private:
 
     juce::Path buildTrace (const WaveformEngine::Trace&) const;
     static juce::String labelFor (WaveformEngine::TimeBase);
+    void paintCursorReadout (juce::Graphics&);
+
+    /** Amplitude (-1..1) to dBFS, floored the same as SpectrumEngine::floorDb. */
+    static float amplitudeToDb (float amplitude) noexcept;
 
         // A copy, not a reference: setBypassed() swaps it for the dimmed variant
     // while BYPASS is engaged. `livePalette` is the look-and-feel's own.
+    // The bypassed bool itself lives on promotable (promotable.isBypassed()).
     const Palette& livePalette;
     Palette palette;
-    bool bypassed = false;
 
     // Timebase control (spec: "The view exposes a control for picking the
     // timebase"). A combo box rather than a cycling button — four options
@@ -88,7 +113,25 @@ private:
     juce::Path current;
     bool triggered = false;
 
-    juce::Rectangle<int> headerArea, readoutArea, wellArea, plotArea;
+    // The reference clip's own trace, overlaid while LINK is engaged - no
+    // phosphor trail of its own, just the live outline, in
+    // palette.dataReference rather than dataPrimary.
+    juce::Path referenceCurrent;
+    bool referenceValid = false;
+    bool linkEnabled = false;
+    bool hasReferenceTrace() const noexcept { return linkEnabled && referenceValid; }
+
+    // Cached raw per-column data behind `current`/`referenceCurrent`, so the
+    // hover readout can look up an exact amplitude at a column without
+    // re-deriving it from the Path (mirrors SpectrumView's curveDb arrays).
+    WaveformEngine::Trace snapshotTrace {}, referenceSnapshotTrace {};
+
+    // Cursor readout position (mirrors SpectrumView's cursorPosition); the
+    // hover boolean itself lives on promotable, shared with the promote
+    // affordance.
+    juce::Point<float> cursorPosition;
+
+    juce::Rectangle<int> headerArea, titleArea, readoutArea, wellArea, plotArea;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WaveformView)
 };

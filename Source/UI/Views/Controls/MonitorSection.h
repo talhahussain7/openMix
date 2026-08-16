@@ -57,7 +57,7 @@ public:
     }
 
 private:
-    static constexpr int numModes = 4;
+    static constexpr int numModes = 3;
 
     struct ModeEntry
     {

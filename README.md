@@ -33,6 +33,8 @@ Built for engineers doing mix and master-bus analysis who want reference compari
 
 openMix analyzes and monitors audio; it does not process or color the signal that passes through to the DAW output. It is not a compressor, EQ, or limiter — no static or dynamic processing is applied to the plugin's audio output. Genre-based placement guides are advisory overlays, not automated correction.
 
+The monitor-path controls (A/B reference playback, mono/mid/side, band-solo) are the one exception, by design: they replace or fold down what reaches the DAW output so you can listen through them live. Meters always read the true mix regardless of these controls, but a host that bounces or renders live output while B, a mono/mid/side mode, or a band solo is engaged captures the monitor-path signal, not the original mix — return these controls to neutral before bouncing.
+
 ## Features
 
 See [docs/features.md](docs/features.md) for the full, current feature list. Summary by area:
