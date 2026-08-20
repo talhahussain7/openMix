@@ -1,0 +1,1 @@
+Add an interactive icon button to the header toolbar that toggles a theme state between light and dark, dynamically updates the root DOM element's theme attribute to apply the corresponding styles, and persists the user's preference in local storage.
