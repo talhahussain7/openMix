@@ -8,10 +8,13 @@ Palette Palette::dark()
     Palette p;
 
     // Core accents, design §2.
-    p.copper           = juce::Colour (0xffE2703A);
-    p.copperBright     = juce::Colour (0xffFF8A50);
-    p.copperDeep       = juce::Colour (0xffA84A21);
-    p.ember            = juce::Colour (0xffFFB07C);
+    // Primary accent is warm/amber yellow #FFB300, with the hover / pressed /
+    // highlight variants derived from it at the same contrast offsets the
+    // original orange family used.
+    p.copper           = juce::Colour (0xffFFB300);
+    p.copperBright     = juce::Colour (0xffFFD166);
+    p.copperDeep       = juce::Colour (0xffB57A00);
+    p.ember            = juce::Colour (0xffFFE4A0);
 
     // Chassis greys, design §2.
     p.graphite900      = juce::Colour (0xff0D0F12);
@@ -24,7 +27,7 @@ Palette Palette::dark()
     p.slate100         = juce::Colour (0xffE0DBD4);
 
     // Data colours, design §2.
-    p.dataPrimary      = juce::Colour (0xffFF8A50);
+    p.dataPrimary      = p.copperBright;
     p.dataReference    = juce::Colour (0xffF2C94C);
     p.dataTertiary     = juce::Colour (0xffF2C94C);
     p.correlationOk    = juce::Colour (0xff6ED7A0);
@@ -43,15 +46,15 @@ Palette Palette::dark()
     p.buttonTop        = p.graphite600;
     p.buttonBottom     = juce::Colour (0xff1B1F25);
 
-    p.buttonEngagedTop    = juce::Colour (0xffF08C55);
-    p.buttonEngagedBottom = juce::Colour (0xffC25A28);
+    p.buttonEngagedTop    = juce::Colour (0xffFFC23A);
+    p.buttonEngagedBottom = juce::Colour (0xffB57A00);
 
     p.knobHighlight    = juce::Colour (0xff3A424C);
     p.knobMid          = juce::Colour (0xff20252C);
     p.knobShadow       = juce::Colour (0xff171B21);
 
-    p.meterLow         = juce::Colour (0xffC25A28);
-    p.meterHigh        = juce::Colour (0xffFF8A50);
+    p.meterLow         = p.buttonEngagedBottom;
+    p.meterHigh        = p.copperBright;
 
     // Outer frame, from the mock's .om element.
     p.chassisTop       = juce::Colour (0xff1E232A);

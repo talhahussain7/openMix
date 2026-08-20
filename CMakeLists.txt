@@ -371,12 +371,40 @@ target_link_libraries(waveformTest
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 
+# ==============================================================================
+# themeTest - Palette checks: the primary accent color is warm/amber yellow
+# #FFB300 rather than the original orange, across the palette tokens and
+# the material gradient stops derived from them. See Tools/ThemeTest.cpp.
+juce_add_console_app(themeTest PRODUCT_NAME "themeTest")
+
+target_sources(themeTest PRIVATE
+    Tools/ThemeTest.cpp
+    Source/UI/Theme/Theme.cpp)
+
+target_include_directories(themeTest PRIVATE
+    Source/UI/Theme)
+
+target_compile_definitions(themeTest PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_STANDALONE_APPLICATION=1
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_REPORT_APP_USAGE=0)
+
+target_link_libraries(themeTest
+    PRIVATE
+        juce::juce_gui_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+
 enable_testing()
 add_test(NAME spectrum COMMAND spectrumTest)
 add_test(NAME loudness COMMAND loudnessTest)
 add_test(NAME stereo COMMAND stereoTest)
 add_test(NAME alignment COMMAND alignmentTest)
 add_test(NAME waveform COMMAND waveformTest)
+add_test(NAME theme COMMAND themeTest)
 
 # ==============================================================================
 # fullTrackWaveformTest - FullTrackWaveform checks (ticket "Full-track
