@@ -3,15 +3,61 @@
 namespace omix
 {
 
-Palette Palette::dark()
+namespace
+{
+    /** Accent colours for the copper skin — the house accent since v0.1. */
+    struct Accents
+    {
+        juce::Colour copper;
+        juce::Colour copperBright;
+        juce::Colour copperDeep;
+        juce::Colour ember;
+        juce::Colour dataPrimary;
+    };
+
+    Accents copperAccents()
+    {
+        return {
+            juce::Colour (0xffE2703A),  // copper
+            juce::Colour (0xffFF8A50),  // copperBright
+            juce::Colour (0xffA84A21),  // copperDeep
+            juce::Colour (0xffFFB07C),  // ember
+            juce::Colour (0xffFF8A50),  // dataPrimary
+        };
+    }
+
+    Accents blueAccents()
+    {
+        return {
+            juce::Colour (0xff3B82F6),  // copper → blue
+            juce::Colour (0xff60A5FA),  // copperBright → blueBright
+            juce::Colour (0xff1E40AF),  // copperDeep → blueDeep
+            juce::Colour (0xff93C5FD),  // ember → blueEmber
+            juce::Colour (0xff60A5FA),  // dataPrimary → blueBright
+        };
+    }
+
+    /** Wire the accent colours into the palette's accent-dependent fields.
+        Called from both dark() and light() so the greys diverge but the accent
+        logic stays in one place. */
+    void applyAccents (Palette& p, Skin skin)
+    {
+        const auto a = (skin == Skin::blue) ? blueAccents() : copperAccents();
+
+        p.copper         = a.copper;
+        p.copperBright   = a.copperBright;
+        p.copperDeep     = a.copperDeep;
+        p.ember          = a.ember;
+        p.dataPrimary    = a.dataPrimary;
+    }
+}
+
+Palette Palette::dark (Skin skin)
 {
     Palette p;
 
-    // Core accents, design §2.
-    p.copper           = juce::Colour (0xffE2703A);
-    p.copperBright     = juce::Colour (0xffFF8A50);
-    p.copperDeep       = juce::Colour (0xffA84A21);
-    p.ember            = juce::Colour (0xffFFB07C);
+    // Core accents, skin-dependent.
+    applyAccents (p, skin);
 
     // Chassis greys, design §2.
     p.graphite900      = juce::Colour (0xff0D0F12);
@@ -23,8 +69,7 @@ Palette Palette::dark()
     p.slate300         = juce::Colour (0xff9A948D);
     p.slate100         = juce::Colour (0xffE0DBD4);
 
-    // Data colours, design §2.
-    p.dataPrimary      = juce::Colour (0xffFF8A50);
+    // Data colours (accent already set by applyAccents).
     p.dataReference    = juce::Colour (0xffF2C94C);
     p.dataTertiary     = juce::Colour (0xffF2C94C);
     p.correlationOk    = juce::Colour (0xff6ED7A0);
@@ -59,6 +104,62 @@ Palette Palette::dark()
     p.chassisBottom    = juce::Colour (0xff0C0E12);
 
     p.hairline         = juce::Colours::white.withAlpha (0.045f);
+
+    return p;
+}
+
+Palette Palette::light (Skin skin)
+{
+    Palette p;
+
+    // Core accents, skin-dependent — same accents, different chassis.
+    applyAccents (p, skin);
+
+    // Chassis greys — inverted from dark: light surfaces, dark text.
+    p.graphite900      = juce::Colour (0xffF8F9FA);   // near-white (well recesses)
+    p.graphite800      = juce::Colour (0xffF1F3F5);   // panel background
+    p.graphite700      = juce::Colour (0xffE9ECEF);   // raised faces
+    p.graphite600      = juce::Colour (0xffDEE2E6);   // button faces
+    p.graphite500      = juce::Colour (0xFFCED4DA);   // bevel highlights
+
+    p.slate300         = juce::Colour (0xff6C757D);   // secondary labels
+    p.slate100         = juce::Colour (0xff212529);   // primary text
+
+    // Data colours (accent already set by applyAccents).
+    p.dataReference    = juce::Colour (0xffB8860B);   // dark gold for contrast on light
+    p.dataTertiary     = juce::Colour (0xffB8860B);
+    p.correlationOk    = juce::Colour (0xff1B7A4A);   // darker green for light bg
+    p.correlationWarn  = juce::Colour (0xFFC0392B);   // muted red for light bg
+    p.grid             = juce::Colour (0xFFDEE2E6);   // subtle gridlines
+    p.gridMajor        = juce::Colour (0xFFADB5BD);   // stronger gridlines
+
+    // Material gradients — light faces, light wells, light buttons.
+    p.panelTop         = juce::Colour (0xFFF8F9FA);
+    p.panelMid         = juce::Colour (0xFFF1F3F5);
+    p.panelBottom      = juce::Colour (0xFFE9ECEF);
+
+    p.wellTop          = juce::Colour (0xFFE2E6EA);   // wells recede slightly
+    p.wellBottom       = juce::Colour (0xFFE9ECEF);
+
+    p.buttonTop        = p.graphite600;
+    p.buttonBottom     = juce::Colour (0xFFF1F3F5);
+
+    p.buttonEngagedTop    = juce::Colour (0xFF60A5FA);
+    p.buttonEngagedBottom = juce::Colour (0xFF1E40AF);
+
+    p.knobHighlight    = juce::Colour (0xFFE9ECEF);
+    p.knobMid          = juce::Colour (0xFFDEE2E6);
+    p.knobShadow       = juce::Colour (0xFFF1F3F5);
+
+    p.meterLow         = juce::Colour (0xFF1E40AF);
+    p.meterHigh        = juce::Colour (0xFF60A5FA);
+
+    // Outer frame — light chassis.
+    p.chassisTop       = juce::Colour (0xFFF8F9FA);
+    p.chassisMid       = juce::Colour (0xFFF1F3F5);
+    p.chassisBottom    = juce::Colour (0xFFE9ECEF);
+
+    p.hairline         = juce::Colours::black.withAlpha (0.06f);
 
     return p;
 }

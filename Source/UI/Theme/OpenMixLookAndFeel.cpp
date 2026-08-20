@@ -8,6 +8,29 @@ namespace omix
 
 OpenMixLookAndFeel::OpenMixLookAndFeel()
 {
+    regeneratePalette();
+}
+
+void OpenMixLookAndFeel::setTheme (Theme newTheme)
+{
+    if (theme == newTheme)
+        return;
+    theme = newTheme;
+    regeneratePalette();
+}
+
+void OpenMixLookAndFeel::setSkin (Skin newSkin)
+{
+    if (skin == newSkin)
+        return;
+    skin = newSkin;
+    regeneratePalette();
+}
+
+void OpenMixLookAndFeel::regeneratePalette()
+{
+    palette = (theme == Theme::light) ? Palette::light (skin) : Palette::dark (skin);
+
     // Only the colours JUCE itself reaches for. Everything the design system
     // draws comes from the palette, not from this scheme.
     setColour (juce::ResizableWindow::backgroundColourId, palette.graphite800);

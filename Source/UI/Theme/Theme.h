@@ -5,10 +5,19 @@
 namespace omix
 {
 
+/** Accent-skin selector: copper (default) or blue. The skin changes the
+    primary accent colour across the whole UI — spectrum mix curve, A/B
+    switch, engaged-button faces, illuminated values, focus rings. */
+enum class Skin { copper, blue };
+
+/** Overall brightness: dark (default) or light. The theme changes the
+    chassis greys and panel/well gradients. Any theme-skin combination is
+    available. */
+enum class Theme { dark, light };
+
 /**
-    Every colour in openMix, in one place. Dark is the default and the only set
-    that exists today; the light and alternate skins land in the Themes ticket,
-    which adds sibling factory functions beside dark().
+    Every colour in openMix, in one place. The factory functions take a Skin
+    and a Theme so that any combination of the two is available.
 
     Nothing outside this struct is allowed to name a hex value. If a drawing
     routine needs a colour that is not here, the colour is missing from the
@@ -55,7 +64,8 @@ struct Palette
     juce::Colour chassisTop, chassisMid, chassisBottom;
     juce::Colour hairline;       // 1 px material border
 
-    static Palette dark();
+    static Palette dark  (Skin skin = Skin::copper);
+    static Palette light (Skin skin = Skin::copper);
 
     /** Bypassed workspace: the mock desaturates and dims everything under the
         header/footer with `filter: saturate(.12) brightness(.72)` (html

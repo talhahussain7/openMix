@@ -148,7 +148,7 @@ target_link_libraries(openMix
 # The plugin window is 1680x1060, which is larger than a laptop display in
 # logical points, so a live screenshot would be clipped. This target renders at
 # full size with no window and is deterministic, which is what makes comparing
-# against docs/openMix Plugin.dc.html worth doing.
+# against docs/openMixPlugin.html worth doing.
 #
 # The design system sources are compiled into this target directly rather than
 # shared as a static library: JUCE modules carry per-target configuration
@@ -534,3 +534,30 @@ target_link_libraries(bandIsolationTest
         juce::juce_recommended_warning_flags)
 
 add_test(NAME bandIsolation COMMAND bandIsolationTest)
+
+# ==============================================================================
+# themeTest - Theme and skin checks (ticket "Themes"): the Palette factories
+# honour both Theme and Skin parameters independently, and the LookAndFeel's
+# setTheme/setSkin preserve the other axis. See Tools/ThemeTest.cpp.
+juce_add_console_app(themeTest PRODUCT_NAME "themeTest")
+
+target_sources(themeTest PRIVATE Tools/ThemeTest.cpp)
+
+target_include_directories(themeTest PRIVATE
+    Source/UI/Theme)
+
+target_compile_definitions(themeTest PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_STANDALONE_APPLICATION=1
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_REPORT_APP_USAGE=0)
+
+target_link_libraries(themeTest
+    PRIVATE
+        juce::juce_gui_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+
+add_test(NAME theme COMMAND themeTest)

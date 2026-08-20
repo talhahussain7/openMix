@@ -23,6 +23,12 @@ public:
 
     const Palette& getPalette() const noexcept { return palette; }
 
+    /** Switch between dark and light themes. The skin is preserved. */
+    void setTheme (Theme theme);
+
+    /** Switch between copper and blue skins. The theme is preserved. */
+    void setSkin (Skin skin);
+
     //== Buttons ==============================================================
     void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
                                bool shouldDrawButtonAsHighlighted,
@@ -59,7 +65,12 @@ public:
     juce::Font getLabelFont (juce::Label&) override;
 
 private:
-    Palette palette { Palette::dark() };
+    Theme theme = Theme::dark;
+    Skin skin = Skin::copper;
+
+    Palette palette;
+
+    void regeneratePalette();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpenMixLookAndFeel)
 };
