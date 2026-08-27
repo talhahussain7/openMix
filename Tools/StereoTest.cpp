@@ -158,6 +158,65 @@ int main()
         checkNear (result.correlation, direct, 0.05f, "running correlation matches the direct form");
     }
 
+    // Balance tests: left/right level difference
+    
+    // Centered signal: equal L and R should give balance near 0
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            const auto sig = 0.5f * sine(n, 440.0f);
+            l = sig;
+            r = sig; 
+        });
+        checkNear (result.balance, 0.0f, 0.02f, "centered signal has balance near zero");
+    }
+
+    // Hard left: only L channel should give strongly negative balance
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            l = 0.5f * sine(n, 440.0f);
+            r = 0.0f; 
+        });
+        check (result.balance < -0.8f, "hard left signal has strongly negative balance (got " + juce::String(result.balance, 3) + ")");
+    }
+
+    // Hard right: only R channel should give strongly positive balance  
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            l = 0.0f;
+            r = 0.5f * sine(n, 440.0f); 
+        });
+        check (result.balance > 0.8f, "hard right signal has strongly positive balance (got " + juce::String(result.balance, 3) + ")");
+    }
+
+    // Left-panned: L stronger than R should give negative balance
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            l = 0.5f * sine(n, 440.0f);
+            r = 0.25f * sine(n, 440.0f); 
+        });
+        checkNear (result.balance, -1.0f / 3.0f, 0.05f, "left-panned signal has negative balance");
+    }
+
+    // Right-panned: R stronger than L should give positive balance
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            l = 0.25f * sine(n, 440.0f);
+            r = 0.5f * sine(n, 440.0f); 
+        });
+        checkNear (result.balance, 1.0f / 3.0f, 0.05f, "right-panned signal has positive balance");
+    }
+
+    // Silence should report centered balance
+    {
+        const auto result = analyse (2.0, [] (int n, float& l, float& r) { 
+            juce::ignoreUnused(n);
+            l = 0.0f;
+            r = 0.0f; 
+        });
+        checkNear (result.balance, 0.0f, 0.01f, "silence has centered balance");
+    }
+
     std::printf (failures == 0 ? "\nall stereo checks passed\n" : "\n%d stereo check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;
 }
+

@@ -44,6 +44,7 @@ public:
         float correlation = 0.0f;      // -1..1 over 300 ms
         float bassCorrelation = 0.0f;  // -1..1, below 90 Hz
         float width = 0.0f;            // side/mid amplitude ratio, 1.0 == neutral
+        float balance = 0.0f;          // left/right level difference, -1 (hard L) .. +1 (hard R), 0 == centered
     };
 
     void prepare (double sampleRateIn)
@@ -65,6 +66,7 @@ public:
 
         full = {};
         bass = {};
+        balanceStats = {};
         bassStateL = bassStateR = 0.0f;
         writePos = 0;
         sinceLastPoint = 0;
@@ -86,6 +88,7 @@ public:
             const auto r = right[n];
 
             full.accumulate (l, r, windowCoefficient);
+            balanceStats.accumulate(l, r, windowCoefficient);
 
             bassStateL += bassCoefficient * (l - bassStateL);
             bassStateR += bassCoefficient * (r - bassStateR);
@@ -120,6 +123,7 @@ public:
         result.correlation     = full.correlation();
         result.bassCorrelation = bass.correlation();
         result.width           = full.width();
+        result.balance         = balanceStats.balance();
 
         return result;
     }
@@ -181,10 +185,34 @@ private:
         }
     };
 
+    /** Running L and R power for balance calculation */
+    struct BalanceStats {
+        float avgL = 0.0f, avgR = 0.0f;
+
+        void accumulate(float l, float r, float coefficient) noexcept
+        {
+            const auto pwrL = std::abs(l);
+            const auto pwrR = std::abs(r);
+            avgL += coefficient * (pwrL - avgL);
+            avgR += coefficient * (pwrR - avgR);
+        }
+
+        /** Returns left/right balance: -1.0 (hard L) .. +1.0 (hard R), 0 == centered */
+        float balance() const noexcept
+        {
+            const auto sum = avgL + avgR;
+            if (sum <= 1.0e-12f) return 0.0f; // silence is balanced
+
+            // Balance as normalized difference: (avgL - avgR) / (avgL + avgR)
+            return juce::jlimit(-1.0f, 1.0f, (avgL - avgR) / sum);
+        }
+    };
+
     double sampleRate = 44100.0;
     float windowCoefficient = 0.0f, bassCoefficient = 0.0f;
 
     Products full, bass;
+    BalanceStats balanceStats;
     float bassStateL = 0.0f, bassStateR = 0.0f;
 
     std::array<Point, numPoints> cloud {};
@@ -192,3 +220,4 @@ private:
 };
 
 } // namespace omix
+
