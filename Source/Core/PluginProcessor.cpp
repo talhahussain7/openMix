@@ -6,6 +6,9 @@ OpenMixAudioProcessor::OpenMixAudioProcessor()
                           .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
+    // Log the plugin version on startup.
+    std::cerr << "openMix v" JucePlugin_VersionString << std::endl;
+
     // Band solo's latency changes only on a message-thread gesture (a hotkey
     // or a range edit) — never inside processBlock() — so it is reported
     // right here rather than polled every block.
