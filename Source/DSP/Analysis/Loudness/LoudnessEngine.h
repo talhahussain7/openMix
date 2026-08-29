@@ -42,6 +42,7 @@ public:
         float samplePeakDb   = -100.0f;
         float truePeakDb     = -100.0f;
         float plr            = 0.0f;   // true peak − integrated
+        float psr            = 0.0f;   // true peak − short-term (added)
         float crest          = 0.0f;   // peak − RMS over 1 s
     };
 
@@ -292,6 +293,9 @@ private:
             }
 
             result.loudnessRange = (float) computeLoudnessRange();
+
+            // Calculate PSR when short-term loudness exists
+            result.psr = result.truePeakDb - result.shortTermLufs;
         }
 
         updateCrest();
